@@ -6,7 +6,7 @@ const { parse } = require("acorn");
 const { applyEdits, key, literal, nodes, unique } = require("./patch-ast-util");
 const { SRC_DIR, relPath } = require("./patch-util");
 const { isRspackFrontend, findFrontendModules, replaceFrontendModule, moduleImports,
-  findModuleCopies, moduleExports } = require("./rspack-util");
+  frontendFiles, rspackModules, moduleExports } = require("./rspack-util");
 const MODULE = "codex-rebuild-sidebar-usage.js";
 const MARKER = "/* CodexRebuildSidebarUsage */";
 const RAIL_MARKER = "/* CodexRebuildSidebarUsageRail */";
@@ -33,6 +33,21 @@ function findSidebarTarget(directory) {
   return unique(candidates, "原生头像侧栏资源");
 }
 
+function findRspackModuleCopies(directory, id) {
+  const result = [];
+  for (const file of frontendFiles(directory)) {
+    const chunkSource = typeof directory === "object"
+      ? directory.readFile(file) : fs.readFileSync(file, "utf8");
+    // 26.1120 使用 `id:(function...)`，共享查找器的 `id(` 预筛选无法命中。
+    if (!chunkSource.includes(`${id}:`) && !chunkSource.includes(`${JSON.stringify(id)}:`)) continue;
+    for (const module of rspackModules(chunkSource)) {
+      if (module.id === id) result.push({ ...module, file, chunkSource });
+    }
+  }
+  if (!result.length) throw new Error(`Rspack 依赖模块缺失：${id}`);
+  return result;
+}
+
 function findRspackSidebarTarget(directory) {
   const target = unique(findFrontendModules(directory, {
     all: ["codex.profileFooter.settingsFallback", "codex.profileFooter.loadingProfile", "sidebarFooter", "hideUsage"],
@@ -47,7 +62,7 @@ function findRspackSidebarTarget(directory) {
     node.arguments[1]?.type === "Identifier"), "头像原生额度订阅");
   const nativeReference = subscription.arguments[0].alternate;
   const nativeImport = unique(moduleImports(target).filter(item => item.local === nativeReference.object.name), "原生额度依赖");
-  const native = unique(findModuleCopies(directory, nativeImport.id), "原生额度派生模块");
+  const native = unique(findRspackModuleCopies(directory, nativeImport.id), "原生额度派生模块");
   const nativeExport = unique(moduleExports(native).filter(item => item.exported === key(nativeReference.property)), "原生额度导出");
   const nativeAst = parse(native.source, { ecmaVersion: "latest" });
   const derived = unique(nativeAst.body.flatMap(node => node.type === "VariableDeclaration" ? node.declarations : [])
@@ -62,7 +77,7 @@ function findRspackSidebarTarget(directory) {
     imports.some(item => item.local === node.init.arguments[0].object.name)), "原生额度共享查询读取");
   const queryReference = queryRead.init.arguments[0];
   const queryImport = unique(imports.filter(item => item.local === queryReference.object.name), "共享额度查询依赖");
-  const queryModule = unique(findModuleCopies(directory, queryImport.id), "共享额度查询模块");
+  const queryModule = unique(findRspackModuleCopies(directory, queryImport.id), "共享额度查询模块");
   const queryExport = unique(moduleExports(queryModule).filter(item => item.exported === key(queryReference.property)), "共享额度查询导出");
   const queryAst = parse(queryModule.source, { ecmaVersion: "latest" });
   const query = unique(queryAst.body.flatMap(node => node.type === "VariableDeclaration" ? node.declarations : [])

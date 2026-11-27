@@ -21,7 +21,8 @@ const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
 const { SRC_DIR, relPath } = require("./patch-util");
-const { frontendFiles, rspackModules } = require("./rspack-util");
+const { key, nodes } = require("./patch-ast-util");
+const { frontendFiles, rspackModules, findFrontendModules, findModuleCopies, moduleImports, moduleExports } = require("./rspack-util");
 
 const AUTH_MARKER = "/* Codex：插件目录认证门槛已关闭。 */";
 const GOAL_MARKER = "/* Codex：Goal 旧门槛已关闭。 */";
@@ -505,6 +506,36 @@ function hasPluginQueryAuthGate(source) {
   return found;
 }
 
+function hasNativePluginCatalogIdentity(assetsDir) {
+  const endpoint = "/ps/plugin-categories/{category_slug}/plugins";
+  const queries = findFrontendModules(assetsDir, { all: [endpoint, 'surface:"plugin_directory"'] });
+  const verified = new Map();
+  return queries.length > 0 && queries.every(module => {
+    const ast = parse(module.source, { ecmaVersion: "latest" });
+    const callbacks = nodes(ast, node => node.type === "Property" && key(node.key) === "queryFn"
+      && node.value.async && nodeContainsString(node.value, module.source, endpoint));
+    if (callbacks.length !== 1) return false;
+    const guard = callbacks[0].value.body.body?.[0];
+    const test = guard?.test;
+    const call = test?.argument?.argument;
+    if (guard?.type !== "IfStatement" || test?.operator !== "!" || test.argument.type !== "AwaitExpression"
+      || guard.consequent.type !== "ReturnStatement" || call?.type !== "CallExpression"
+      || call.arguments.length !== 3 || call.callee.type !== "SequenceExpression") return false;
+    const member = call.callee.expressions.at(-1);
+    const imports = moduleImports(module).filter(entry => entry.local === member?.object?.name);
+    if (member?.type !== "MemberExpression" || imports.length !== 1) return false;
+    const { id } = imports[0], exported = key(member.property), identity = `${id}:${exported}`;
+    if (!verified.has(identity)) {
+      const copies = findModuleCopies(assetsDir, id);
+      verified.set(identity, copies.every(copy => copy.source.includes("unverifiedReadId")
+        && moduleExports(copy).some(exp => exp.exported === exported
+          && exp.value.startsWith("async function(") && exp.value.includes('"unavailable"')
+          && exp.value.includes('"chatgpt"') && exp.value.includes("await "))));
+    }
+    return verified.get(identity);
+  });
+}
+
 function rulesForSource(source) {
   const rules = [];
   if (hasPluginQueryAuthGate(source)) {
@@ -613,11 +644,11 @@ function locateTargets(platform, sourceDir = SRC_DIR) {
     }
     if (!hasRspackFrontend) targets.push(...legacyCandidates);
 
-    // Rule 4: main process 的原生 feature defaults 仍在旧构建布局中。
+    // Rule 4: 原生 feature defaults 也可能位于 shared/early-bootstrap chunk。
     const buildDir = path.join(sourceDir, currentPlatform, "_asar", ".vite", "build");
     if (fs.existsSync(buildDir)) {
       for (const name of fs.readdirSync(buildDir)) {
-        if (!name.startsWith("main-") || !name.endsWith(".js")) continue;
+        if (!name.endsWith(".js")) continue;
         const file = path.join(buildDir, name);
         const source = fs.readFileSync(file, "utf-8");
         if (source.includes("externalBrowserUseAllowed")
@@ -818,8 +849,14 @@ function main() {
   for (const currentPlatform of getPlatforms(platform, SRC_DIR)) {
     const current = phases.get(currentPlatform) || {};
     if (!current.auth) {
-      console.log(`[x] ${currentPlatform}: plugin auth gate was not recognized`);
-      failed++;
+      const assets = path.join(SRC_DIR, currentPlatform, "_asar", "webview", "assets");
+      // 新目录按宿主及账号身份发请求，沿用原生的身份校验与未验证状态。
+      if (hasNativePluginCatalogIdentity(assets)) {
+        console.log(`[ok] ${currentPlatform}: native plugin catalog identity chain verified`);
+      } else {
+        console.log(`[x] ${currentPlatform}: plugin auth gate was not recognized`);
+        failed++;
+      }
     }
     if (!current.browser) {
       console.log(`[x] ${currentPlatform}: browser-use gate was not recognized`);

@@ -24,6 +24,14 @@ const ast = source => parse(source, { ecmaVersion: "latest", sourceType: "script
 function properties(node) {
   return node?.type === "ObjectExpression" ? Object.fromEntries(node.properties.filter(prop => prop.type === "Property").map(prop => [key(prop.key), prop.value])) : {};
 }
+function hasMessageSender(node) {
+  if (node?.type === "ArrowFunctionExpression") return true;
+  // 新版优先采用带回执的发送器，旧 IPC 调用仍是同一属性的后备实现。
+  return node?.type === "LogicalExpression" && node.operator === "??"
+    && node.left.type === "ChainExpression" && node.left.expression.type === "CallExpression"
+    && key(node.left.expression.callee.property) === "createAcknowledgedSender"
+    && node.right.type === "ArrowFunctionExpression";
+}
 function patchMain(source) {
   const matches = [];
   walk(ast(source), (node, parents) => {
@@ -80,7 +88,8 @@ function patchPreload(source) {
   const objects = bridge.type === "ObjectExpression" ? [{ init: bridge }] : declarations.filter(node => node.id.name === bridge.name && node.init?.type === "ObjectExpression");
   if (imports.length !== 1 || objects.length !== 1) throw new Error("官方 preload Electron 依赖或桥对象缺失");
   const object = objects[0].init, props = properties(object);
-  if (!PRELOAD_CONTRACTS.every(name => props[name]?.type === "ArrowFunctionExpression")) throw new Error("官方 preload 桥缺少当前必要通信契约");
+  if (!PRELOAD_CONTRACTS.every(name => name === "sendMessageFromView"
+    ? hasMessageSender(props[name]) : props[name]?.type === "ArrowFunctionExpression")) throw new Error("官方 preload 桥缺少当前必要通信契约");
   const ipc = `${symbol}.ipcRenderer`;
   const injection = `,${PRELOAD_MARKER}rebuildSettings:{read:()=>${ipc}.sendSync(${JSON.stringify(CHANNELS.read)}),write:patch=>${ipc}.invoke(${JSON.stringify(CHANNELS.write)},patch),onChange:fn=>{if(typeof fn!=="function")throw new TypeError("本地外观配置监听器必须是函数");const listener=(_event,value)=>fn(value);${ipc}.on(${JSON.stringify(CHANNELS.changed)},listener);return()=>${ipc}.removeListener(${JSON.stringify(CHANNELS.changed)},listener)}}`;
   if (source.includes(PRELOAD_MARKER)) {

@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { MARKER, getProviderMetadata, patchSource } = require("./patch-provider-quota");
-const { patchRspackComposer } = require("./patch-provider-quota");
+const { patchRspackComposer, patchRspackQuotaCaller } = require("./patch-provider-quota");
 
 test("Rspack 按实际 Provider 隔离两项额度原因，保留其他禁发原因与 Hook", () => {
   const source = 'function Composer(){let scope=useScope(),conversation=thread(),host=hostId(),saved=(0,read.thread)(deps.host,conversation),context;'
@@ -38,6 +38,79 @@ test("Rspack 按实际 Provider 隔离两项额度原因，保留其他禁发原
     assert.equal(hookCalls, 4, "原有 Hook 与新增 Provider Hook 每次仍无条件执行");
   }
   assert.throws(() => patchRspackComposer(source.replace('"usage-limit"', '"different-limit"'), options), /quota composer/);
+});
+
+test("26.1120 在资格选择器消费端按同一 Provider 语义隔离额度原因", () => {
+  const source = [
+    "function Caller(){",
+    'let thread="thread-a",host=(0,read)(u.qX,thread),controller=useController(),',
+    "quota=(0,read)(P.o,host),other=external&&\"caller-disabled\",otherBlocked=blocked&&\"provider-blocked\",joined;",
+    "let{configData:config}=(0,read.config)({conversationId:thread,hostId:host});",
+    "save(config.isConfigDataPending,config.resolvedConfig,controller.value.kind);",
+    "cache()?(joined=[other,otherBlocked,quota].filter(Boolean)):joined=cached;",
+    'let result=joined.join(",");return{submitDisabledReasons:result}}',
+  ].join("");
+  const options = { providerModule: "tl5a", providerExport: "jR",
+    selectorModule: "a6kU", selectorExport: "o",
+    imports: [{ local: "u", id: "tl5a" }, { local: "P", id: "a6kU" }] };
+  const patched = patchRspackQuotaCaller(source, options);
+  assert.equal(patchRspackQuotaCaller(patched, options), patched);
+  const vm = require("node:vm");
+  let state = {}, hookCalls = 0;
+  const provider = {}, selector = {}, host = {};
+  const readHook = (atom, key) => {
+    if (atom === host) {
+      hookCalls++;
+      assert.equal(key, "thread-a");
+      return "local";
+    }
+    if (atom === provider) {
+      hookCalls++;
+      assert.equal(key, "thread-a");
+      return state.threadProvider ?? null;
+    }
+    if (atom === selector) {
+      hookCalls++;
+      assert.equal(key, "local");
+      return "reserve-limit,usage-limit";
+    }
+    throw new Error("unknown atom");
+  };
+  readHook.config = () => ({ configData: {
+    isConfigDataPending: state.pending ?? false,
+    resolvedConfig: {
+      model_provider: state.provider ?? "custom",
+      model_providers: { custom: { base_url: state.baseUrl ?? "https://proxy.example/v1" } },
+    },
+  } });
+  const context = vm.createContext({
+    URL, external: true, blocked: true, cached: [], save() {},
+    u: { qX: host, jR: provider }, P: { o: selector },
+    useController: () => ({ value: state.controller ?? { kind: "local" } }),
+    read: readHook,
+    cache: () => true,
+  });
+  vm.runInContext(patched, context);
+  for (const [scenario, expected] of [
+    [{}, "caller-disabled,provider-blocked"],
+    [{ baseUrl: "https://chatgpt.com/backend-api/codex" },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ pending: true }, "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ threadProvider: "openai" }, "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ provider: "openai" }, "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ controller: { kind: "cloud" } },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ controller: { kind: "new", cloudThreadPrototype: true } },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+  ]) {
+    state = scenario;
+    hookCalls = 0;
+    assert.equal(context.Caller().submitDisabledReasons, expected);
+    assert.equal(hookCalls, 3, "主机、Provider 与资格选择器读取必须无条件执行");
+  }
+  assert.throws(() => patchRspackQuotaCaller(
+    source.replace("other,otherBlocked,quota", "other,otherBlocked"), options),
+  /submit reasons array/);
 });
 
 function fixture() {

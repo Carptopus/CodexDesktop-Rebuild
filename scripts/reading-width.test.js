@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { patchSettings } = require("./patch-reading-layout");
 
 async function readingModule() {
   return import(pathToFileURL(path.join(__dirname, "runtime", "reading-width.mjs")).href);
@@ -82,4 +83,31 @@ test("宽度滑杆显示强调色进度、主题轨道和键盘焦点", async ()
   assert.match(css, /color-mix\(in srgb,currentColor 18%,transparent\)/);
   assert.match(css, /\[data-codex-rebuild-width-control\]:focus-visible/);
   assert.match(css, /\[data-codex-rebuild-width-control\]:disabled/);
+});
+
+function settingsSource({ duplicateRow = false } = {}) {
+  const row = `(0,n.jsx)(L.GC,{entry:eD.vx.uiFontSize,description:e,control:r})`;
+  return [
+    "function Appearance(){const marker=\"settings.appearance.visualStyle\";const[state]=(0,r.useState)(50);return[(0,e.jsx)(Theme,{section:\"visual\"})]}",
+    "function Theme(){return(0,e.jsx)(Variant,{section:\"visual\",showVariantTitle:!0,variant:\"dark\"})}",
+    "function Variant(props){const{section,showVariantTitle,variant}=props;return(0,e.jsx)(Card,{headerControl:null,children:[null]})}",
+    "function Font(){const e=(0,n.jsx)(Format,{id:\"settings.appearance.uiFontSize.description\"});let u=(0,x.A)();const t=u.formatMessage({id:\"settings.general.appearance.sansFontSize\"});const r=(0,n.jsx)(\"div\",{});",
+    `return ${row}`,
+    ...(duplicateRow ? [`;${row}`] : []),
+    "}",
+  ].join("\n");
+}
+
+test("26.1120 使用 entry 的原生设置行可唯一注入阅读设置", () => {
+  const source = settingsSource();
+  const patched = patchSettings(source);
+
+  assert.match(patched, /codex-rebuild-reading-width:visual-card/);
+  assert.ok(patched.includes("__renderCodexReadingWidth(r,e,L.GC,(0,x.A)());"));
+  assert.equal(patchSettings(patched), patched);
+});
+
+test("26.1120 原生设置行不唯一时明确失败", () => {
+  assert.throws(() => patchSettings(settingsSource({ duplicateRow: true })),
+    /原生外观设置行 数量异常（2）/);
 });

@@ -163,6 +163,48 @@ test("Rspack 独立恢复工厂保留 fresh 门槛并恢复 API-key 首页完整
   assert.equal(patchRspackNavigation(result.source, "restore").status, "already-patched");
 });
 
+test("Rspack 块级恢复保留原生快照与 onNavigate，且 API-key 特例只用于首页", () => {
+  const original = fixture();
+  const source = original.slice(original.indexOf("function restore"), original.indexOf("return s?nativeRestore"))
+    .replace("state:o})", "state:o,fresh:f=!1,onNavigate:p})")
+    .replace("if(s&&c!=null", "if(!f&&s&&c!=null")
+    .replace("u=remembered(e", "u=f?null:remembered(e") +
+    "if(s){let ok=nativeRestore(e,u,{...o,sidebarDestinationId:void 0});return ok&&p?.(u.location),ok}" +
+    "return i(u.location.pathname,{state:{...u.location.state,...o}}),p?.(u.location),!0}";
+  const result = patchRspackNavigation(source, "restore");
+  assert.equal(patchRspackNavigation(result.source, "restore").status, "already-patched");
+  assert.throws(() => patchRspackNavigation(result.source.replace("...o,sidebarDestinationId", "...other,sidebarDestinationId"),
+    "restore"), /首页完整恢复分支/);
+
+  const location = { pathname: "/local/recorded", state: { sidebarThreadLocationId: "chats" } };
+  const events = [];
+  const restore = Function("events", "location", `
+    const AE="capability", CH="location", PM="mode";
+    const areaOf=(_store,value)=>value===location?"home":value.area;
+    const same=value=>value;
+    const snapshot={departedAt:42,location,selectedProject:{id:"project"},draftClientThreadId:"draft"};
+    const remembered=()=>snapshot;
+    const nativeRestore=(_store,record,state)=>{events.push(["prepare",record,state]);return state.success};
+    ${result.source}
+    return (overrides={})=>restore({get:()=>undefined},
+      {accountKey:"auth:apikey",auth:{},area:"home",navigate:(...args)=>events.push(["direct",...args]),
+       onNavigate:value=>events.push(["notified",value]),productMode:"codex",state:{success:true},...overrides});
+  `)(events, location);
+
+  assert.equal(restore(), true);
+  assert.deepEqual(events.splice(0), [["prepare", {
+    departedAt: 42, location, selectedProject: { id: "project" }, draftClientThreadId: "draft",
+  }, { success: true, sidebarDestinationId: undefined }], ["notified", location]]);
+  assert.equal(restore({ state: { success: false } }), false);
+  assert.deepEqual(events.splice(0).map(event => event[0]), ["prepare"]);
+  assert.equal(restore({ fresh: true }), true);
+  assert.deepEqual(events.splice(0), [["direct", "/"]]);
+  assert.equal(restore({ accountKey: "chatgpt:account" }), true);
+  assert.deepEqual(events.splice(0).map(event => event[0]), ["direct", "notified"]);
+  assert.equal(restore({ area: "space" }), true);
+  assert.deepEqual(events.splice(0), [["direct", "/"]]);
+});
+
 test("API-key 在活动导航记录器写入真实会话", () => {
   const result = patchSource(fixture());
 
@@ -411,6 +453,42 @@ test("CLI 从共享账户字段的多个 chunk 中选择唯一完整首页链路
   assert.equal(fs.readFileSync(primary, "utf8"), patched);
   fs.writeFileSync(shared, unrelated + MARKER);
   assert.equal(run(true).status, 1, "无跟踪器却包含残缺补丁时仍须拒绝");
+});
+
+test("Rspack 首页记录与恢复工厂共用分块时一起应用补丁", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-home-rspack-"));
+  const segments = ["win", "_asar", "webview", "assets"];
+  const directories = segments.map((_, i) => path.join(root, ...segments.slice(0, i + 1)));
+  const file = path.join(directories.at(-1), "fixture.js");
+  t.after(() => {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    for (const directory of [...directories.reverse(), root]) {
+      if (fs.existsSync(directory)) fs.rmdirSync(directory);
+    }
+  });
+  for (const directory of directories) fs.mkdirSync(directory);
+  const input = fixture();
+  const [active, restore, rail] = ["function Active", "function restore", "function Rail"]
+    .map(name => input.indexOf(name));
+  const nativeHelpers = 'function nativeRestore(store,record,state){return store.prepareNavigation(record.location,{state})}' +
+    'const locationField="sidebarThreadLocationId";';
+  const chunk = 'export const __rspack_esm_ids=[1];export const __webpack_modules__={' +
+    `tracker(e,t,n){${input.slice(active, restore)}},` +
+    `restore(e,t,n){${input.slice(restore, rail)}${nativeHelpers}}};`;
+  fs.writeFileSync(file, chunk);
+  const run = (...flags) => spawnSync(process.execPath,
+    [path.join(__dirname, "patch-api-key-home-navigation.js"), "win", ...flags],
+    { encoding: "utf8", env: { ...process.env, CODEX_PATCH_SOURCE_DIR: root } });
+  const check = run("--check");
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(fs.readFileSync(file, "utf8"), chunk);
+  const apply = run();
+  assert.equal(apply.status, 0, apply.stderr);
+  const patched = fs.readFileSync(file, "utf8");
+  assert.ok([MARKER, HOME_CURRENT_MARKER, HOME_STATE_MARKER, HOME_RESTORE_MARKER]
+    .every(marker => patched.includes(marker)));
+  assert.equal(run().status, 0);
+  assert.equal(fs.readFileSync(file, "utf8"), patched);
 });
 
 test("26.1021 真实资源：首页记录、离开和设置页完整恢复", {

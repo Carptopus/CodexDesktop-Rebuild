@@ -29,7 +29,7 @@ const reading = require("./patch-reading-layout");
 const remote = require("./patch-remote-control");
 
 const TOKENS = [
-  "__codexQuotaThreadProvider", "modelProvider||null", "Codex：API-key",
+  quota.MARKER, "modelProvider||null", "Codex：API-key",
   "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
   "CodexRebuildServiceTierApiKey", "codex-rebuild-local-accent-presets",
   "codex-rebuild-hide-pet-menu", "codex-rebuild-hide-invite-menu",
@@ -88,7 +88,45 @@ function moduleIndex(assets) {
   };
 }
 
-function verifyQuota(index, target, metadata) {
+function verifyModernQuota(target, metadata, selector) {
+  const source = quota.patchRspackQuotaCaller(target.source, {
+    providerModule: metadata.module.id, providerExport: metadata.exported,
+    selectorModule: selector.module.id, selectorExport: selector.exported,
+    imports: moduleImports(target),
+  });
+  assert.equal(source, target.source, "新版额度调用方必须已完整应用补丁");
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  const getHelper = name => unique(ast.body.filter(node => node.type === "FunctionDeclaration"
+    && node.id.name === name), name);
+  const helper = getHelper("__codexScopeProviderQuotaReasons");
+  const endpointHelper = getHelper("hasExternalBaseUrl");
+  const assignment = unique(nodes(ast, node => node.type === "AssignmentExpression"
+    && node.right.type === "CallExpression" && node.right.callee.name === helper.id.name), "新版额度调用");
+  const [input, lookup, configBinding, controllerBinding] = assignment.right.arguments;
+  assert.equal(lookup.type, "CallExpression");
+  const read = lookup.callee.type === "SequenceExpression" ? lookup.callee.expressions.at(-1) : lookup.callee;
+  assert.equal(read.type, "MemberExpression");
+  const [atom, conversation] = lookup.arguments;
+  const invoke = (reasons, threadProvider, config, controller) => vm.runInNewContext(
+    `${text(source, endpointHelper)}\n${text(source, helper)}\n${text(source, assignment)}`, {
+      URL, [read.object.name]: { [property(read)]: () => threadProvider },
+      [atom.object.name]: { [property(atom)]: {} }, [conversation.name]: "thread",
+      [input.name]: reasons, [configBinding.name]: config, [controllerBinding.name]: controller,
+    }, { timeout: 1000 });
+  for (const [name, provider, endpoint, extra, expected] of QUOTA_SCENARIOS) {
+    const config = { isConfigDataPending: !!extra.pending, resolvedConfig: {
+      model_provider: provider, model_providers: { local: { base_url: endpoint, requires_openai_auth: true } },
+    } };
+    const controller = { value: { kind: extra.kind ?? "local", cloudThreadPrototype: !!extra.cloud } };
+    const reasons = "reserve-limit,usage-limit" + (extra.loading ? ",service-tier-loading" : "");
+    assert.equal(Boolean(invoke(reasons, extra.saved ?? null, config, controller)), expected, `${target.id}: ${name}`);
+    const original = `${reasons},caller-disabled`;
+    assert.equal(invoke(original, extra.saved ?? null, config, controller),
+      expected && !extra.loading ? original : `${extra.loading ? "service-tier-loading," : ""}caller-disabled`, name);
+  }
+}
+
+function verifyQuota(target, metadata) {
   const source = quota.patchRspackComposer(target.source, {
     providerModule: metadata.module.id,
     providerExport: metadata.exported,
@@ -139,22 +177,7 @@ function verifyQuota(index, target, metadata) {
   for (const root of [guardStatement, reasonStatement, reasonList]) walk(root, node => {
     if (node.type === "Identifier") names.add(node.name);
   });
-  const scenarios = [
-    ["第三方服务不受官方额度禁发", "local", "https://provider.example/v1", {}, false],
-    ["保存的官方任务不跟随全局第三方", "local", "https://provider.example/v1", { saved: "openai" }, true],
-    ["保存的第三方任务优先", "openai", "https://provider.example/v1", { saved: "local" }, false],
-    ["官方保留额度限制", "openai", "https://provider.example/v1", {}, true],
-    ["第三方无端点仍受保护", "local", null, {}, true],
-    ["ChatGPT 端点仍受保护", "local", "https://chatgpt.com/backend-api/codex", {}, true],
-    ["ChatGPT 子域仍受保护", "local", "https://api.chatgpt.com./", {}, true],
-    ["非法端点保留限制", "local", "file:///tmp", {}, true],
-    ["配置未就绪保留限制", "local", "https://provider.example/v1", { pending: true }, true],
-    ["云任务不绕过", "local", "https://provider.example/v1", { kind: "cloud" }, true],
-    ["新建本地允许第三方", "local", "https://provider.example/v1", { kind: "new" }, false],
-    ["新建云原型不绕过", "local", "https://provider.example/v1", { kind: "new", cloud: true }, true],
-    ["第三方真实加载错误仍阻止发送", "local", "https://provider.example/v1", { loading: true }, true],
-  ];
-  for (const [name, provider, endpoint, extra, expected] of scenarios) {
+  for (const [name, provider, endpoint, extra, expected] of QUOTA_SCENARIOS) {
     const context = Object.fromEntries([...names].map(item => [item, false]));
     Object.assign(context, {
       URL, Boolean,
@@ -186,6 +209,22 @@ function verifyQuota(index, target, metadata) {
   return true;
 }
 
+const QUOTA_SCENARIOS = [
+    ["第三方服务不受官方额度禁发", "local", "https://provider.example/v1", {}, false],
+    ["保存的官方任务不跟随全局第三方", "local", "https://provider.example/v1", { saved: "openai" }, true],
+    ["保存的第三方任务优先", "openai", "https://provider.example/v1", { saved: "local" }, false],
+    ["官方保留额度限制", "openai", "https://provider.example/v1", {}, true],
+    ["第三方无端点仍受保护", "local", null, {}, true],
+    ["ChatGPT 端点仍受保护", "local", "https://chatgpt.com/backend-api/codex", {}, true],
+    ["ChatGPT 子域仍受保护", "local", "https://api.chatgpt.com./", {}, true],
+    ["非法端点保留限制", "local", "file:///tmp", {}, true],
+    ["配置未就绪保留限制", "local", "https://provider.example/v1", { pending: true }, true],
+    ["云任务不绕过", "local", "https://provider.example/v1", { kind: "cloud" }, true],
+    ["新建本地允许第三方", "local", "https://provider.example/v1", { kind: "new" }, false],
+    ["新建云原型不绕过", "local", "https://provider.example/v1", { kind: "new", cloud: true }, true],
+    ["第三方真实加载错误仍阻止发送", "local", "https://provider.example/v1", { loading: true }, true],
+];
+
 function verifyHomeRecorder(index, target) {
   assert.equal(home.patchRspackNavigation(target.source, "tracker").status, "already-patched");
   const source = target.source, position = source.indexOf(home.MARKER);
@@ -206,15 +245,16 @@ function verifyHomeRecorder(index, target) {
     ? official.callee.expressions.at(-1) : official.callee;
   const dependency = unique(moduleImports(target).filter(item => item.local === recorder.object.name));
   const indexed = index.modules.filter(item => item.id === dependency.id);
-  const module = unique(indexed.length ? indexed : findModuleCopies(index.assets, dependency.id),
-    "记录器模块");
-  const exported = unique(moduleExports(module).filter(item =>
-    item.exported === property(recorder)), "记录器导出");
-  const moduleAst = parse(module.source, {
-    ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true,
-  });
-  assert.equal(nodes(moduleAst, node => node.type === "FunctionDeclaration" &&
-    node.id?.name === exported.value).length, 1, "官方首页记录器定义必须唯一");
+  const recorderCopies = indexed.length ? indexed : findModuleCopies(index.assets, dependency.id);
+  for (const module of recorderCopies) {
+    const exported = unique(moduleExports(module).filter(item =>
+      item.exported === property(recorder)), "记录器导出");
+    const moduleAst = parse(module.source, {
+      ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true,
+    });
+    assert.equal(nodes(moduleAst, node => node.type === "FunctionDeclaration" &&
+      node.id?.name === exported.value).length, 1, "每份官方首页记录器定义必须唯一");
+  }
   const callback = nodes(owner, node => node.type === "ArrowFunctionExpression" &&
     node.start <= position && node.end >= position)
     .sort((left, right) => left.end - left.start - (right.end - right.start))[0];
@@ -586,9 +626,11 @@ function verifyRspackFrontend(assets) {
   const metadata = quota.rspackProviderMetadata(index.assets);
   const quotaCopies = index.copies(quota.MARKER, "Provider quota");
   assert.ok(quotaCopies.length, "Provider Composer 必须存在");
-  assert.equal(new Set(quotaCopies.map(target => target.id)).size, 1,
-    "Provider Composer 副本必须来自同一原生模块");
-  quotaCopies.forEach(target => verifyQuota(index, target, metadata));
+  const selector = quota.rspackQuotaSelectorMetadata(index.assets);
+  for (const target of quotaCopies) {
+    if (selector && target.source.includes("__codexScopeProviderQuotaReasons")) verifyModernQuota(target, metadata, selector);
+    else verifyQuota(target, metadata);
+  }
 
   const trackers = index.copies(home.MARKER, "首页记录器");
   const restores = index.copies(home.HOME_CURRENT_MARKER, "首页恢复");
@@ -625,7 +667,7 @@ function verifyRspackFrontend(assets) {
       const output = verifySidebarWithExistingSmoke(index.assets);
       return {
         passed: true,
-        quotaScenarios: quotaCopies.length * 13,
+        quotaScenarios: quotaCopies.length * QUOTA_SCENARIOS.length,
         quotaCopies: quotaCopies.length,
         fastSettingsCopies: settingsCopies.length,
         fastRequestCopies: requestCopies.length,

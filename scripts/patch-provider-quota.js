@@ -17,6 +17,7 @@ const CUSTOM = "__codexUsesCustomProvider";
 const PROVIDER = "__codexQuotaProvider";
 const THREAD_PROVIDER = "__codexQuotaThreadProvider";
 const PROVIDER_CONFIG = "__codexQuotaProviderConfig";
+const SCOPED_QUOTA_REASONS = "__codexScopeProviderQuotaReasons";
 const PLATFORMS = ["mac-arm64", "mac-x64", "win", "unix"];
 
 function walk(node, visit, root = node, ownScope = false) {
@@ -174,6 +175,27 @@ function rspackProviderMetadata(directory) {
   return definitions[0];
 }
 
+function rspackQuotaSelectorMetadata(directory) {
+  const candidates = findFrontendModules(directory, {
+    all: ["reserve-limit", "usage-limit", "filter(Boolean).join"],
+  });
+  if (!candidates.length) return null;
+  const selectors = candidates.flatMap(module => {
+    const ast = parseModule(module.source);
+    return nodes(ast, node => node.type === "VariableDeclarator" && node.id.type === "Identifier"
+      && node.init?.type === "CallExpression"
+      && nodes(node.init, child => child.type === "ArrayExpression"
+        && child.elements.some(element => nodes(element, term => value(term) === "reserve-limit").length === 1)
+        && child.elements.some(element => nodes(element, term => value(term) === "usage-limit").length === 1)).length === 1)
+      .map(node => ({ module, declarator: node,
+        exported: unique(moduleExports(module).filter(item => item.value === node.id.name),
+          "Rspack quota selector export").exported }));
+  });
+  const ids = [...new Set(selectors.map(item => `${item.module.id}:${item.exported}`))];
+  unique(ids, "Rspack quota selector module");
+  return selectors[0];
+}
+
 function patchRspackComposer(source, { providerModule, providerExport, imports }) {
   const ast = parseModule(source);
   const composer = unique(ast.body.filter(node => node.type === "FunctionDeclaration"
@@ -259,13 +281,116 @@ function patchRspackComposer(source, { providerModule, providerExport, imports }
   return result;
 }
 
+function patchRspackQuotaCaller(source, { providerModule, providerExport,
+  selectorModule, selectorExport, imports }) {
+  const ast = parseModule(source);
+  const composer = unique(ast.body.filter(node => node.type === "FunctionDeclaration"
+    && source.slice(node.start, node.end).includes("submitDisabledReasons")), "Rspack quota caller");
+  const own = nodes(composer, () => true, true);
+  const declarations = own.filter(node => node.type === "VariableDeclarator");
+  const selectorDependency = unique(imports.filter(item => item.id === selectorModule),
+    "Rspack quota selector dependency");
+  const providerDependency = unique(imports.filter(item => item.id === providerModule),
+    "Rspack saved-provider dependency");
+  const selectorRead = unique(nodes(composer, node => node.type === "CallExpression"
+    && node.arguments.length === 2 && node.arguments[0]?.type === "MemberExpression"
+    && node.arguments[0].object.name === selectorDependency.local
+    && property(node.arguments[0]) === selectorExport
+    && node.arguments[1]?.type === "Identifier"), "Rspack quota selector read");
+  const quota = unique(declarations.filter(node => node.init === selectorRead),
+    "Rspack scoped quota reasons");
+  if (quota.id.type !== "Identifier") throw new Error("Rspack quota reason binding changed");
+  const quotaName = quota.id.name;
+  const submit = unique(nodes(composer, node => node.type === "Property"
+    && property(node) === "submitDisabledReasons"), "Rspack submit reasons property");
+  if (submit.value.type !== "Identifier") throw new Error("Rspack submit reasons binding changed");
+  const joined = unique(declarations.filter(node => node.id.type === "Identifier"
+    && node.id.name === submit.value.name && node.init?.type === "CallExpression"
+    && node.init.callee.type === "MemberExpression" && property(node.init.callee) === "join"),
+  "Rspack submit reasons join");
+  const filteredName = joined.init.callee.object;
+  if (filteredName.type !== "Identifier") throw new Error("Rspack submit reasons source changed");
+  const filtered = unique(own.filter(node => node.type === "AssignmentExpression"
+    && node.left.type === "Identifier" && node.left.name === filteredName.name
+    && node.right.type === "CallExpression" && node.right.callee.type === "MemberExpression"
+    && property(node.right.callee) === "filter"),
+  "Rspack submit reasons filter");
+  const array = filtered.right.callee.object;
+  if (array?.type !== "ArrayExpression"
+    || array.elements.filter(element => element?.type === "Identifier" && element.name === quotaName).length !== 1) {
+    throw new Error("Rspack submit reasons array changed");
+  }
+  const host = selectorRead.arguments[1];
+  const hostRead = unique(declarations.filter(node => node.id.type === "Identifier"
+    && node.id.name === host.name && node.init?.type === "CallExpression"
+    && node.init.callee.type === "SequenceExpression" && node.init.arguments.length === 2
+    && node.init.arguments[1]?.type === "Identifier"), "Rspack quota host read");
+  const conversation = hostRead.init.arguments[1];
+  const configNames = unique([...new Set(nodes(composer, node => property(node) === "isConfigDataPending")
+    .map(node => unwrap(node).object?.name).filter(Boolean))], "Rspack quota config");
+  const configDeclaration = unique(own.filter(node => node.type === "VariableDeclaration"
+    && node.declarations.some(declaration => declaration.id.type === "ObjectPattern"
+      && declaration.id.properties.some(prop => property(prop) === "configData"
+        && prop.value?.type === "Identifier" && prop.value.name === configNames))),
+  "Rspack quota config declaration");
+  const scope = unique([...new Set(own.filter(node => property(node) === "kind"
+    && property(unwrap(node).object) === "value").map(node => unwrap(unwrap(node).object).object.name))],
+  "Rspack quota controller");
+  if (configDeclaration.start < quota.start || configDeclaration.end > array.start) {
+    throw new Error("Rspack quota config ordering changed");
+  }
+  const hook = source.slice(selectorRead.callee.start, selectorRead.callee.end);
+  const scoped = `${quotaName}=${SCOPED_QUOTA_REASONS}(${quotaName},`
+    + `(${hook})(${providerDependency.local}.${providerExport},${conversation.name}),`
+    + `${configNames},${scope});`;
+  const helper = `${MARKER}\n${hasExternalBaseUrl.toString()}\n${__codexScopeProviderQuotaReasons.toString()}\n`;
+  if (source.includes(MARKER)) {
+    if (source.split(MARKER).length !== 2 || !source.includes(helper)
+      || source.split(scoped).length !== 2) {
+      throw new Error("Rspack quota caller marker is incomplete");
+    }
+    return source;
+  }
+  if ([CUSTOM, PROVIDER, THREAD_PROVIDER, PROVIDER_CONFIG, SCOPED_QUOTA_REASONS, hasExternalBaseUrl.name]
+    .some(name => source.includes(name))) {
+    throw new Error("Rspack quota caller binding already exists without its marker");
+  }
+  let result = source;
+  for (const edit of [
+    { start: 0, end: 0, text: helper },
+    { start: configDeclaration.end, end: configDeclaration.end, text: scoped },
+  ].sort((a, b) => b.start - a.start)) {
+    result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+  }
+  parseModule(result);
+  return result;
+}
+
 function patchRspack(directory, check) {
   const metadata = rspackProviderMetadata(directory);
-  const targets = findFrontendModules(directory, { all: ["submitDisabledReasons", "reserve-limit", "usage-limit", "isConfigDataPending"] });
+  const legacyTargets = findFrontendModules(directory,
+    { all: ["submitDisabledReasons", "reserve-limit", "usage-limit", "isConfigDataPending"] });
+  const selector = rspackQuotaSelectorMetadata(directory);
+  const modernTargets = selector ? findFrontendModules(directory, {
+    all: ["submitDisabledReasons"],
+    test: (source, target) => {
+      const selectorImport = moduleImports(target).filter(item => item.id === selector.module.id);
+      return selectorImport.length === 1
+        && source.includes(`${selectorImport[0].local}.${selector.exported}`);
+    },
+  }) : [];
+  const targets = [...new Set([...legacyTargets, ...modernTargets])];
+  if (!targets.length) throw new Error("Rspack quota composer module is ambiguous/missing (0)");
   unique([...new Set(targets.map(target => target.id))], "Rspack quota composer module");
   for (const target of targets) {
-    const source = patchRspackComposer(target.source, { providerModule: metadata.module.id,
-      providerExport: metadata.exported, imports: moduleImports(target) });
+    const imports = moduleImports(target);
+    const modern = modernTargets.includes(target);
+    const source = modern
+      ? patchRspackQuotaCaller(target.source, { providerModule: metadata.module.id,
+        providerExport: metadata.exported, selectorModule: selector.module.id,
+        selectorExport: selector.exported, imports })
+      : patchRspackComposer(target.source, { providerModule: metadata.module.id,
+        providerExport: metadata.exported, imports });
     const result = replaceFrontendModule(target, source);
     if (!check && result !== target.chunkSource) fs.writeFileSync(target.file, result);
   }
@@ -287,6 +412,24 @@ function hasExternalBaseUrl(provider) {
   } catch {
     return false;
   }
+}
+
+function __codexScopeProviderQuotaReasons(reasons, threadProvider, config, controller) {
+  const scope = controller?.value;
+  if (!((scope?.kind === "local") || (scope?.kind === "new" && !scope.cloudThreadPrototype))) {
+    return reasons;
+  }
+  const provider = threadProvider ??
+    (config?.isConfigDataPending ? null : config?.resolvedConfig?.model_provider);
+  const providerConfig = config?.isConfigDataPending
+    ? null : config?.resolvedConfig?.model_providers?.[provider];
+  if (typeof provider !== "string" || !provider.trim() || provider === "openai"
+      || !hasExternalBaseUrl(providerConfig)) {
+    return reasons;
+  }
+  return reasons.split(",")
+    .filter(reason => reason !== "reserve-limit" && reason !== "usage-limit")
+    .join(",");
 }
 
 function patchSource(source, options) {
@@ -469,4 +612,5 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { MARKER, getProviderMetadata, patchSource, rspackProviderMetadata, patchRspackComposer };
+module.exports = { MARKER, getProviderMetadata, patchSource, rspackProviderMetadata,
+  rspackQuotaSelectorMetadata, patchRspackComposer, patchRspackQuotaCaller };

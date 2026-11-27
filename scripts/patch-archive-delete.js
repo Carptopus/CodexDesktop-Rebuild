@@ -984,7 +984,8 @@ function locateRspackArchiveArtifacts(assetsDir) {
     }
   });
   const managerTargets = modules.filter((module) => {
-    if (!module.source.includes("listArchivedThreads")) return false;
+    if (!module.source.includes("deleteArchivedConversation") ||
+      !module.source.includes("deleteAllArchivedConversations")) return false;
     try {
       return inspectManagerDeleteChain(parseRspackModule(module)).length === 1;
     } catch {
@@ -994,8 +995,7 @@ function locateRspackArchiveArtifacts(assetsDir) {
   return { providerTargets, uiTargets, runtimeTargets, managerTargets };
 }
 
-function patchRspackArchiveProviders(assetsDir, isCheck) {
-  const { providerTargets } = locateRspackArchiveArtifacts(assetsDir);
+function patchRspackArchiveProviders(assetsDir, providerTargets, isCheck) {
   if (providerTargets.length === 0) {
     throw new Error("Rspack archived list provider query target not found");
   }
@@ -1042,9 +1042,7 @@ function patchRspackArchiveProviders(assetsDir, isCheck) {
   return { patched, already };
 }
 
-function inspectRspackNativeArchiveDelete(assetsDir) {
-  const { uiTargets, runtimeTargets, managerTargets } =
-    locateRspackArchiveArtifacts(assetsDir);
+function inspectRspackNativeArchiveDelete({ uiTargets, runtimeTargets, managerTargets }) {
   if (uiTargets.length !== 1 || runtimeTargets.length !== 1 || managerTargets.length !== 1) {
     throw new Error(
       "Rspack 归档删除链路数量异常：" +
@@ -1068,9 +1066,10 @@ function inspectRspackNativeArchiveDelete(assetsDir) {
 
 function patchRspackArchivePlatform(platform, isCheck) {
   const assetsDir = path.join(SRC_DIR, platform, "_asar", "webview", "assets");
+  const artifacts = locateRspackArchiveArtifacts(assetsDir);
+  const native = inspectRspackNativeArchiveDelete(artifacts);
   console.log(`  [layer 0] ${platform}: Rspack archived lists query all model providers`);
-  const providerResult = patchRspackArchiveProviders(assetsDir, isCheck);
-  const native = inspectRspackNativeArchiveDelete(assetsDir);
+  const providerResult = patchRspackArchiveProviders(assetsDir, artifacts.providerTargets, isCheck);
   console.log(
     `  [ok] ${platform}: native archived deletion verified ` +
     `(${native.mutationFunction}/${native.rowFunction}, ${native.deleteProps} row)`,

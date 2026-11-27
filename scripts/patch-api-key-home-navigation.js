@@ -15,7 +15,7 @@ const path = require("node:path");
 const { parse } = require("acorn");
 const { applyEdits, literal, nodes, unique } = require("./patch-ast-util");
 const { SRC_DIR, relPath } = require("./patch-util");
-const { isRspackFrontend, findFrontendModules, replaceFrontendModule } = require("./rspack-util");
+const { isRspackFrontend, findFrontendModules } = require("./rspack-util");
 
 const MARKER = "/* Codex：API-key 首页使用官方记录器。 */";
 const BROKEN_TRACKER_MARKER = "/* Codex：API-key 首页记录真实会话。 */";
@@ -259,7 +259,7 @@ function findHomeRestore(ast, source) {
         current,
         currentHome,
         gate,
-        preparedRestore: findPreparedRestoreCheck(fn, store, capability),
+        preparedRestore: findPreparedRestoreCheck(fn, store, capability, bindings),
         markerPresent: currentHome.markerPresent,
       });
     }
@@ -268,40 +268,41 @@ function findHomeRestore(ast, source) {
   return candidates[0] ?? null;
 }
 
-function findPreparedRestoreCheck(fn, store, capability) {
-  const candidates = [];
-  for (const conditional of nodes(fn,
-    item => item.type === "ConditionalExpression", { ownScope: true })) {
-    const prepared = conditional.consequent;
-    const direct = conditional.alternate;
-    const testPatched = isApiKeyRestoreOverride(conditional.test);
-    if (!testPatched &&
-      (conditional.test?.type !== "Identifier" || conditional.test.name !== capability)) continue;
-    if (
-      prepared?.type !== "CallExpression" ||
-      prepared.arguments[0]?.type !== "Identifier" || prepared.arguments[0].name !== store ||
-      prepared.arguments[1]?.type !== "Identifier" ||
-      direct?.type !== "SequenceExpression") continue;
-    candidates.push({ node: conditional.test });
-  }
+function isPreparedRestoreBlock(branch, store, state) {
+  if (branch.alternate != null || branch.consequent?.type !== "BlockStatement") return false;
+  const [declaration, exit] = branch.consequent.body;
+  if (branch.consequent.body.length !== 2 || declaration?.type !== "VariableDeclaration" ||
+    declaration.declarations.length !== 1 || exit?.type !== "ReturnStatement") return false;
+  const [{ id, init }] = declaration.declarations;
+  if (id?.type !== "Identifier" || init?.type !== "CallExpression" ||
+    init.arguments.length !== 3 || init.arguments[0]?.name !== store ||
+    init.arguments[1]?.type !== "Identifier") return false;
+  const options = init.arguments[2];
+  if (options?.type !== "ObjectExpression" || !options.properties.some(property =>
+    property.type === "SpreadElement" && property.argument?.name === state) ||
+    !options.properties.some(property => propertyName(property) === "sidebarDestinationId")) return false;
+  const returned = exit.argument;
+  return returned?.type === "SequenceExpression" &&
+    returned.expressions.at(-1)?.type === "Identifier" && returned.expressions.at(-1).name === id.name;
+}
+
+function findPreparedRestoreCheck(fn, store, capability, { accountKey, area, state }) {
+  const candidates = nodes(fn, item => {
+    if (!["ConditionalExpression", "IfStatement"].includes(item.type)) return false;
+    const test = item.test;
+    if (!(test.type === "Identifier" && test.name === capability) &&
+      !isApiKeyHomeGate(test, capability, accountKey, area)) return false;
+    // 新版先执行完整恢复，再按其结果通知 onNavigate；只替换入口条件。
+    if (item.type === "IfStatement") return isPreparedRestoreBlock(item, store, state);
+    const prepared = item.consequent;
+    return prepared?.type === "CallExpression" && prepared.arguments[0]?.type === "Identifier" &&
+      prepared.arguments[0].name === store && prepared.arguments[1]?.type === "Identifier" &&
+      item.alternate?.type === "SequenceExpression";
+  }, { ownScope: true });
   if (candidates.length !== 1) {
     throw new Error(`首页完整恢复分支 数量异常（${candidates.length}）`);
   }
-  return candidates[0];
-}
-
-function isApiKeyRestoreOverride(node) {
-  if (node?.type !== "LogicalExpression" || node.operator !== "||" ||
-    node.left?.type !== "Identifier") return false;
-  const conditions = logicalOperands(node.right, "&&");
-  return conditions.length === 2 &&
-    conditions.some(item => item.type === "BinaryExpression" &&
-      ["===", "=="].includes(item.operator) &&
-      item.left?.type === "Identifier" &&
-      literal(item.right) === "auth:apikey") &&
-    conditions.some(item => item.type === "BinaryExpression" &&
-      ["===", "=="].includes(item.operator) &&
-      literal(item.right) === "home");
+  return { node: candidates[0].test };
 }
 
 function activeDestinationStatement(tracker) {
@@ -413,7 +414,8 @@ function patchSource(source) {
       homeRestore.accountKey, homeRestore.area);
     const currentHomePatched = homeRestore.currentHome.state != null &&
       homeRestore.currentHome.markerPresent;
-    const preparedRestorePatched = isApiKeyRestoreOverride(homeRestore.preparedRestore.node);
+    const preparedRestorePatched = isApiKeyHomeGate(homeRestore.preparedRestore.node,
+      homeRestore.capability, homeRestore.accountKey, homeRestore.area);
     if (trackerPatched && !source.slice(tracker.callback.start, tracker.callback.end).includes(MARKER)) {
       throw new Error("API-key 放行逻辑存在但缺少本项目标记");
     }
@@ -512,7 +514,10 @@ function patchRspackNavigation(source, role) {
   const markers = [HOME_CURRENT_MARKER, HOME_STATE_MARKER, HOME_RESTORE_MARKER];
   if (markers.every(marker => source.includes(marker))) {
     if (!isApiKeyHomeGate(restore.gate, restore.capability, restore.accountKey, restore.area)
-      || !home.markerPresent || !isApiKeyRestoreOverride(restore.preparedRestore.node)) throw new Error("首页恢复补丁结构异常");
+      || home.state == null || !home.markerPresent ||
+      !isApiKeyHomeGate(restore.preparedRestore.node, restore.capability, restore.accountKey, restore.area)) {
+      throw new Error("首页恢复补丁结构异常");
+    }
     return { status: "already-patched", source };
   }
   if (markers.some(marker => source.includes(marker))) throw new Error("首页恢复补丁标记不完整");
@@ -537,7 +542,24 @@ function patchRspack(directory, check) {
     if (!targets.length || new Set(targets.map(target => target.id)).size !== 1) throw new Error(`首页 ${role} 模块不唯一`);
     for (const target of targets) plans.push({ target, result: patchRspackNavigation(target.source, role) });
   }
-  for (const { target, result } of plans) if (!check && result.status === "patched") fs.writeFileSync(target.file, replaceFrontendModule(target, result.source), "utf8");
+  const updates = new Map();
+  for (const { target, result } of plans) {
+    if (result.status !== "patched") continue;
+    if (!updates.has(target.file)) updates.set(target.file, []);
+    updates.get(target.file).push({ target, replacement: result.source });
+  }
+  const patchedChunks = [...updates].map(([file, edits]) => {
+    const source = fs.readFileSync(file, "utf8");
+    if (edits.some(({ target }) => target.chunkSource !== source)) {
+      throw new Error(`首页 Rspack 分块在定位后发生变化：${relPath(file)}`);
+    }
+    return { file, source: applyEdits(source, edits.map(({ target, replacement }) => ({
+      start: target.start, end: target.end, replacement,
+    }))) };
+  });
+  if (!check) {
+    for (const chunk of patchedChunks) fs.writeFileSync(chunk.file, chunk.source, "utf8");
+  }
   console.log(`  [ok] Rspack 首页记录与恢复 ${plans.length} 个模块已核对${check ? "；dry-run" : ""}`);
 }
 

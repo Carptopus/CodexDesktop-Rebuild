@@ -9,12 +9,14 @@ const { spawnSync } = require("node:child_process");
 const { nodes } = require("./patch-ast-util");
 
 const {
+  AGGREGATOR_MARKER,
   DIRECT_ACTION_ID,
   LEGACY_MARKER,
   MARKER,
   SIDEBAR_MARKER,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  patchRspackMenuAggregatorSource,
   patchRspackModuleSource,
   patchSidebarSource,
   patchSource,
@@ -682,6 +684,124 @@ test("Rspack 工作区菜单顶层入口不保存偏好，原打开方式仍保�
   assert.equal(opened.target, "editor");
   assert.equal(opened.persistPreferredTargetPath, "C:/worktree");
   assert.equal(writes, 1);
+});
+
+function createRspackSingleWorkspaceMenuBundle() {
+  return [
+    "function buildSingleOpen({scope:s,cwd:c,hostId:h}){",
+    "return function({targets:f,failed:u,worktrees:w,isEverydayWorkMode:m,onOpenInTarget:o}){",
+    "let available=f?.filter(e=>!e.hidden&&!0===e.available);",
+    "function items(e){return available?.map(t=>({id:`open-workspace-in-${t.id}`,",
+    "message:t.label,icon:t.icon,onSelect:()=>o(t.target,t.appPath,e)}))}",
+    "return{id:\"open-workspace-in\",message:\"Open in\",icon:\"open-icon\",",
+    "submenu:items(`C:/repo`)}",
+    "}}",
+    "const invocation={scope:rootScope,cwd:\"C:/repo\",hostId:\"local\",",
+    "onOpenInTarget:(target,appPath,worktree)=>{",
+    "rootScope.query.setData(key,{preferredTarget:target},value=>value);",
+    "return rootScope.get(mut).mutateAsync({target,appPath,",
+    "persistPreferredTargetPath:worktree})}};",
+  ].join("");
+}
+
+function createRspackMenuAggregatorBundle() {
+  return [
+    "function aggregateMenu({scope:s,openWorkspaceItem:o}){",
+    "let priorItems=[{id:`other-action`}];",
+    "let eZ=o;",
+    "return{id:\"window\",items:[...priorItems,...null==eZ?[]:[eZ]]}",
+    "}",
+  ].join("");
+}
+
+test("Rspack 单对象工作区菜单经唯一聚合器提升直接入口", async () => {
+  const result = patchRspackModuleSource({
+    source: createRspackSingleWorkspaceMenuBundle(),
+    requireName: "n",
+  });
+  assert.equal(result.status, "patched", result.error?.message);
+  assert.match(result.source, /__codexFileManagerAction:/);
+  assert.match(result.source, /persistPreferredTargetPath:__crPersistPreferredTarget\?/);
+  assert.equal(patchRspackModuleSource({ source: result.source }).status, "already-patched");
+
+  const ast = acorn.parse(result.source, {
+    ecmaVersion: "latest",
+    sourceType: "script",
+    allowReturnOutsideFunction: true,
+  });
+  const builderNode = nodes(ast, (node) =>
+    node.type === "FunctionExpression" &&
+    node.params[0]?.properties?.some((property) => property.key?.name === "targets"))[0];
+  const callbackNode = nodes(ast, (node) =>
+    node.type === "Property" && node.key?.name === "onOpenInTarget" &&
+    node.value?.type === "ArrowFunctionExpression")[0];
+  assert.ok(builderNode && callbackNode);
+  let opened = null;
+  let writes = 0;
+  const callback = vm.runInNewContext(
+    `(${result.source.slice(callbackNode.value.start, callbackNode.value.end)})`,
+    {
+      rootScope: {
+        query: { setData() { writes++; } },
+        get: () => ({ async mutateAsync(value) { opened = value; return { success: true }; } }),
+      },
+      key: "targets",
+      mut: "open",
+    },
+  );
+  const builder = vm.runInNewContext(
+    `(${result.source.slice(builderNode.start, builderNode.end)})`,
+    { navigator: { platform: "Win32" } },
+  );
+  const official = builder({
+    targets: [{ target: "fileManager", available: true, icon: "folder" }],
+    failed: false,
+    worktrees: [],
+    isEverydayWorkMode: false,
+    onOpenInTarget: callback,
+  });
+  assert.equal(official.id, "open-workspace-in");
+  assert.equal(official.__codexFileManagerAction.id, DIRECT_ACTION_ID);
+  const withoutFileManager = builder({ targets: [], onOpenInTarget: callback });
+  assert.equal(withoutFileManager.__codexFileManagerAction.icon, "open-icon");
+  await official.__codexFileManagerAction.onSelect();
+  assert.equal(opened.target, "fileManager");
+  assert.equal(opened.persistPreferredTargetPath, undefined);
+  assert.equal(writes, 0);
+  await official.submenu[0].onSelect();
+  assert.equal(opened.persistPreferredTargetPath, "C:/repo");
+  assert.equal(writes, 1);
+
+  const aggregator = patchRspackMenuAggregatorSource(createRspackMenuAggregatorBundle());
+  assert.equal(aggregator.status, "patched");
+  assert.ok(aggregator.source.includes(AGGREGATOR_MARKER));
+  assert.equal(patchRspackMenuAggregatorSource(aggregator.source).status, "already-patched");
+  assert.equal(patchRspackMenuAggregatorSource(aggregator.source.replace(
+    "...null==__crFileManagerAction?[]:[__crFileManagerAction],", "",
+  )).status, "incomplete-menu-aggregator-marker");
+  const expected = {
+    id: "open-workspace-in",
+    submenu: [{ id: "open-workspace-in-fileManager" }],
+    __codexFileManagerAction: { id: DIRECT_ACTION_ID, onSelect() {} },
+  };
+  const aggregate = vm.runInNewContext(
+    `${aggregator.source};result=aggregateMenu({scope:{},openWorkspaceItem:openItem})`,
+    { openItem: expected },
+  );
+  assert.deepEqual(Array.from(aggregate.items, (item) => item.id), [
+    "other-action",
+    DIRECT_ACTION_ID,
+    "open-workspace-in",
+  ]);
+  assert.equal("__codexFileManagerAction" in aggregate.items[2], false);
+});
+
+test("Rspack 菜单聚合结构漂移时 fail-closed", () => {
+  const changed = patchRspackMenuAggregatorSource(
+    "function aggregateMenu({scope:s,openWorkspaceItem:o}){let eq=[];let eZ=o;" +
+    "return{id:\"window\",items:[...eq,eZ]}}",
+  );
+  assert.equal(changed.status, "unexpected-menu-aggregator-spread-count");
 });
 
 test("CLI 在实际资源目录执行 check → apply → check，重复目标在写入前被拒绝", t => {

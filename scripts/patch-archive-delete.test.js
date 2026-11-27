@@ -1,5 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 const {
   analyzeArchivedListProviders,
@@ -78,6 +82,65 @@ test("归档 Provider 修复不改变活动列表、显式过滤和其他调用"
   assert.equal(repeated.code, expected);
   assert.equal(repeated.edits, 0);
   assert.equal(repeated.alreadyAllProviders, 2);
+});
+
+test("Rspack 管理器与列表方法拆分后沿用原生删除并应用跨 Provider 查询", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-archive-"));
+  const directories = ["win", "_asar", "webview", "assets"].map((_, i, parts) =>
+    path.join(root, ...parts.slice(0, i + 1)));
+  const assets = directories.at(-1);
+  const file = path.join(assets, "fixture.js");
+  const source = [
+    'export const __rspack_esm_ids=[1];export const __webpack_modules__={',
+    'controls(e,t,n){function Screen(manager){const [pending,setPending]=useState(null);',
+    'const run=target=>target.kind==="all"?manager.deleteAllArchivedConversations():manager.deleteArchivedConversation(target.thread.id);',
+    'const config={mutationFn:run};const mutation=useMutation(config);',
+    'const confirm=()=>{if(pending){setPending(null);mutation.mutate(pending)}};',
+    'return ui(Dialog,{onConfirm:confirm,children:ui(Group,{onDelete:thread=>setPending({kind:"single",thread})})})}',
+    'function Group({onDelete:remove}){return ui(Row,{showDeleteButton:!0,onDelete:()=>remove(thread)})}',
+    'function Row({showDeleteButton:show,onDelete:remove}){return show?button({onClick:()=>remove()}):null}',
+    'function list(manager){return manager.listAllThreads({archived:!0,modelProviders:null})}},',
+    'manager(e,t,n){class Manager{deleteArchivedConversation(id){return remove({runtime:this.runtime},id)}',
+    'deleteAllArchivedConversations(){return remove({runtime:this.runtime})}}',
+    'function remove(context,id){return context.runtime.deleteArchivedThreads("local",id)}',
+    'function send(client,id){return client.sendAppServerRequest("thread/delete",{threadId:id})}',
+    'function notify(event,manager){if(event.method==="thread/deleted")manager.handleThreadDeletion([event.params.threadId])}},',
+    'runtime(e,t,n){const bridge={deleteArchivedThreads(hostId,threadId){return threadId==null?',
+    'api.deleteAllArchivedThreads({hostId}):api.deleteArchivedThread({hostId,threadId})}}}};',
+  ].join("");
+  function run(...args) {
+    return spawnSync(process.execPath, [path.join(__dirname, "patch-archive-delete.js"), "win", ...args], {
+      encoding: "utf8", env: { ...process.env, CODEX_PATCH_SOURCE_DIR: root },
+    });
+  }
+
+  try {
+    for (const directory of directories) fs.mkdirSync(directory);
+    fs.writeFileSync(file, source);
+    const check = run("--check");
+    assert.equal(check.status, 0, check.stderr);
+    assert.equal(fs.readFileSync(file, "utf8"), source);
+    const apply = run();
+    assert.equal(apply.status, 0, apply.stderr);
+    assert.match(apply.stdout, /native: 1, routes: 0, buttons: 0/);
+    const patched = source.replace("modelProviders:null", "modelProviders:[]");
+    assert.equal(fs.readFileSync(file, "utf8"), patched);
+    const repeat = run();
+    assert.equal(repeat.status, 0, repeat.stderr);
+    assert.equal(fs.readFileSync(file, "utf8"), patched);
+
+    const disconnected = source.replace("context.runtime.deleteArchivedThreads", "context.other.deleteArchivedThreads");
+    fs.writeFileSync(file, disconnected);
+    const rejected = run();
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /manager=0/);
+    assert.equal(fs.readFileSync(file, "utf8"), disconnected);
+  } finally {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    for (const directory of [...directories.reverse(), root]) {
+      if (fs.existsSync(directory)) fs.rmdirSync(directory);
+    }
+  }
 });
 
 test("新版主进程拆包后单条和批量归档删除均须连接协议", () => {

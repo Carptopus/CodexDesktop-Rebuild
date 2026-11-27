@@ -119,12 +119,18 @@ function patchSettings(source) {
   const cardJsx = cardCallee.object.name;
   const fonts = ast.body.filter(node => node.type === "FunctionDeclaration" && source.slice(node.start, node.end).includes("settings.appearance.uiFontSize.description"));
   if (fonts.length !== 1) throw new Error("原生设置行结构未知");
-  let row;
+  const rows = [];
   walk(fonts[0], node => {
     if (node.type !== "CallExpression" || node.arguments[1]?.type !== "ObjectExpression") return;
     const names = node.arguments[1].properties.map(prop => key(prop.key));
-    if (["label", "description", "control"].every(name => names.includes(name))) row = source.slice(node.arguments[0].start, node.arguments[0].end);
+    if (names.length !== 3 || new Set(names).size !== 3
+      || !["entry", "description", "control"].every(name => names.includes(name))) return;
+    const properties = Object.fromEntries(node.arguments[1].properties.map(prop => [key(prop.key), prop]));
+    if (properties.entry.value?.type === "MemberExpression"
+      && key(properties.entry.value.property) === "uiFontSize") rows.push(node);
   });
+  const rowCall = unique(rows, "原生外观设置行");
+  const row = source.slice(rowCall.arguments[0].start, rowCall.arguments[0].end);
   // 从原生设置组件的 formatMessage 接收者，反向识别 useIntl 调用。
   const fontDeclarations = [];
   walk(fonts[0], node => { if (node.type === "VariableDeclarator") fontDeclarations.push(node); });
@@ -134,7 +140,7 @@ function patchSettings(source) {
       if (declaration) intlCalls.push(source.slice(declaration.init.callee.start, declaration.init.callee.end));
     }
   });
-  if (!row || !intlCalls.length || new Set(intlCalls).size !== 1) throw new Error("原生设置行/语言上下文未知");
+  if (!intlCalls.length || new Set(intlCalls).size !== 1) throw new Error("原生设置语言上下文未知");
   const at = cardCalls[0].children.end - 1;
   const placement = `,${PLACEMENT_MARKER}${appearanceProps.section}===\`visual\`&&(!${appearanceProps.showVariantTitle}||${appearanceProps.variant}===\`dark\`)&&(0,${cardJsx}.jsx)(${MARKER},{})`;
   const result = `import {renderReadingWidth as __renderCodexReadingWidth} from "./${MODULE}";\n`

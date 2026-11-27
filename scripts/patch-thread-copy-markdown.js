@@ -10,6 +10,7 @@ const {
   replaceFrontendModule,
   rspackModules,
   moduleExports,
+  moduleImports,
 } = require("./rspack-util");
 
 const MARKER = "/* CodexRebuild: copy complete conversation Markdown */";
@@ -39,6 +40,240 @@ function operands(node) {
   return node?.type === "LogicalExpression" && node.operator === "&&"
     ? [...operands(node.left), ...operands(node.right)]
     : [node];
+}
+
+function objectPatternBindings(pattern) {
+  const bindings = new Map();
+  if (pattern?.type !== "ObjectPattern") return bindings;
+  for (const property of pattern.properties) {
+    if (property.type !== "Property") continue;
+    const key = name(property.key);
+    const value = property.value?.type === "Identifier"
+      ? property.value
+      : property.value?.type === "AssignmentPattern" &&
+          property.value.left?.type === "Identifier"
+        ? property.value.left
+        : null;
+    if (key != null && value != null) bindings.set(key, value.name);
+  }
+  return bindings;
+}
+
+function objectProperties(node) {
+  const properties = new Map();
+  if (node?.type !== "ObjectExpression") return properties;
+  for (const property of node.properties) {
+    if (property.type === "Property") properties.set(name(property.key), property.value);
+  }
+  return properties;
+}
+
+function isTrue(node) {
+  return node?.type === "Literal" && node.value === true ||
+    node?.type === "UnaryExpression" && node.operator === "!" &&
+      node.argument?.type === "Literal" && node.argument.value === 0;
+}
+
+function inspectNativeCopyAction(source) {
+  if (!source.includes(ERROR_ID)) return null;
+  let ast;
+  try {
+    ast = parse(source, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return null;
+  }
+  const actions = collect(ast, (node) =>
+    ["FunctionExpression", "ArrowFunctionExpression"].includes(node.type) &&
+    node.params[0]?.type === "ObjectPattern" &&
+    source.slice(node.start, node.end).includes(ERROR_ID));
+  if (actions.length !== 1) return null;
+  const [action] = actions;
+  const bindings = objectPatternBindings(action.params[0]);
+  const required = [
+    "scope",
+    "conversationId",
+    "hostId",
+    "threadAccess",
+    "parentConversationId",
+    "getMarkdown",
+    "intl",
+  ];
+  if (!required.every((key) => bindings.has(key))) return null;
+
+  const controllers = collect(action, (node) =>
+    node.type === "VariableDeclarator" &&
+    node.id?.type === "Identifier" &&
+    node.init?.type === "NewExpression" &&
+    name(node.init.callee) === "AbortController");
+  if (controllers.length !== 1) return null;
+  const [controller] = controllers;
+  const signals = collect(action, (node) =>
+    node.type === "VariableDeclarator" &&
+    node.id?.type === "ObjectPattern" &&
+    node.init?.type === "Identifier" &&
+    node.init.name === controller.id.name &&
+    objectPatternBindings(node.id).has("signal"));
+  if (signals.length !== 1) return null;
+  const signal = objectPatternBindings(signals[0].id).get("signal");
+
+  const historyLoads = collect(action, (node) =>
+    node.type === "CallExpression" &&
+    name(node.callee?.property) === "ensureConversationHistoryLoaded");
+  const forceLoads = historyLoads.filter((call) => {
+    const options = objectProperties(call.arguments[2]);
+    return isTrue(options.get("force")) &&
+      options.get("threadAccess")?.type === "Identifier" &&
+      options.get("threadAccess").name === bindings.get("threadAccess");
+  });
+  const primaryLoads = forceLoads.filter((call) =>
+    call.arguments[0]?.type === "Identifier" &&
+    call.arguments[0].name === bindings.get("conversationId"));
+  if (primaryLoads.length !== 1 || forceLoads.length !== 2) return null;
+
+  const ancestryCalls = collect(action, (node) =>
+    node.type === "CallExpression" &&
+    name(node.callee?.property) === "getConversationAncestry" &&
+    node.arguments.length === 1 &&
+    node.arguments[0]?.type === "Identifier" &&
+    node.arguments[0].name === bindings.get("conversationId"));
+  const parentReads = collect(action, (node) =>
+    node.type === "MemberExpression" &&
+    name(node.property) === "parentThreadId");
+  if (ancestryCalls.length !== 1 || parentReads.length !== 1) return null;
+
+  const parentLoads = forceLoads.filter((call) =>
+    call !== primaryLoads[0] &&
+    call.arguments[0]?.type === "Identifier" &&
+    call.arguments[0].name !== bindings.get("conversationId"));
+  if (parentLoads.length !== 1) return null;
+
+  const renderCalls = collect(action, (node) =>
+    node.type === "CallExpression" &&
+    node.callee?.type === "Identifier" &&
+    node.callee.name === bindings.get("getMarkdown") &&
+    node.arguments.length >= 2);
+  if (renderCalls.length !== 1) return null;
+  const renderCall = renderCalls[0];
+  if (
+    renderCall.arguments[0]?.type !== "Identifier" ||
+    renderCall.arguments[0].name !== signal ||
+    renderCall.arguments[1]?.type !== "Identifier" ||
+    renderCall.arguments[1].name !== parentLoads[0].arguments[0].name ||
+    primaryLoads[0].start >= ancestryCalls[0].start ||
+    ancestryCalls[0].start >= parentLoads[0].start ||
+    parentLoads[0].start >= renderCall.start
+  ) {
+    return null;
+  }
+  return {
+    action: action.id?.name ?? "<anonymous>",
+    signal,
+    parent: parentLoads[0].arguments[0].name,
+  };
+}
+
+function inspectNativeCopyReader(modules) {
+  const readers = [];
+  for (const module of modules) {
+    let exports;
+    try {
+      exports = moduleExports(module);
+    } catch {
+      continue;
+    }
+    for (const entry of exports) {
+      const value = entry.value;
+      if (
+        value.includes("parentConversationId") &&
+        value.includes("\"unloaded\"") &&
+        value.includes("\"missing\"") &&
+        value.includes("\"unavailable\"") &&
+        value.includes("\"error\"") &&
+        value.includes("\"ready\"") &&
+        value.includes("throwIfAborted") &&
+        value.includes("isBackgroundSubagentsEnabled:!0")
+      ) {
+        readers.push({ module, ...entry });
+      }
+    }
+  }
+  return readers.length === 1 ? readers[0] : null;
+}
+
+function inspectNativeCopyWiring(modules, reader) {
+  let matched = null;
+  for (const module of modules) {
+    if (!module.source.includes("getMarkdown")) continue;
+    const imports = new Map(moduleImports(module)
+      .filter((entry) => entry.id === reader.module.id)
+      .map((entry) => [entry.local, entry]));
+    if (imports.size === 0) continue;
+    let ast;
+    try {
+      ast = parse(module.source, {
+        ecmaVersion: "latest",
+        sourceType: "script",
+        allowReturnOutsideFunction: true,
+      });
+    } catch {
+      continue;
+    }
+    walk(ast, (node) => {
+      if (matched || node.type !== "Property" || name(node.key) !== "getMarkdown") {
+        return;
+      }
+      const calls = collect(node.value, (candidate) => {
+        if (candidate.type !== "CallExpression" || candidate.arguments.length < 3) {
+          return false;
+        }
+        const callee = candidate.callee?.type === "SequenceExpression"
+          ? candidate.callee.expressions.at(-1)
+          : candidate.callee;
+        return name(callee?.property) === reader.exported &&
+          callee.object?.type === "Identifier" &&
+          imports.has(callee.object.name);
+      });
+      if (calls.length === 1) {
+        const callee = calls[0].callee?.type === "SequenceExpression"
+          ? calls[0].callee.expressions.at(-1)
+          : calls[0].callee;
+        matched = { module, import: imports.get(callee.object.name), call: calls[0] };
+      }
+    });
+  }
+  return matched;
+}
+
+function inspectNativeRspackCopyPath(module) {
+  const action = inspectNativeCopyAction(module.source);
+  if (action == null) return null;
+  let modules;
+  try {
+    modules = rspackModules(module.chunkSource);
+  } catch {
+    return null;
+  }
+  const reader = inspectNativeCopyReader(modules);
+  if (reader == null) return null;
+  const wiringModules = new Map(modules.map((entry) => [
+    `${entry.file}:${entry.id}`,
+    entry,
+  ]));
+  for (const related of module.relatedModules ?? []) {
+    wiringModules.set(`${related.file}:${related.id}`, related);
+  }
+  const wiring = inspectNativeCopyWiring([...wiringModules.values()], reader);
+  if (wiring == null) return null;
+  return {
+    action,
+    readerModule: reader.module.id,
+    readerExport: reader.exported,
+    wiringModule: wiring.module.id,
+  };
 }
 
 function findHelpers(ast, source) {
@@ -220,6 +455,10 @@ function patchRspackModuleSource(module) {
       return { status: "unexpected-shape", source, reason: error.message };
     }
   }
+  const native = inspectNativeRspackCopyPath(module);
+  if (native != null) {
+    return { status: "native", source, native };
+  }
   if (!source.includes(ERROR_ID)) return { status: "signature-missing", source };
 
   let ast;
@@ -338,7 +577,16 @@ function findTargets(platform) {
         errors.push(`${current}: Rspack 复制动作模块数量异常（${candidates.length}）`);
         continue;
       }
-      targets.push({ platform: current, rspack: true, ...candidates[0] });
+      const relatedModules = findFrontendModules(assets, {
+        all: ["getMarkdown", "parentConversationId"],
+      }).filter((candidate) =>
+        candidate.file !== candidates[0].file || candidate.id !== candidates[0].id);
+      targets.push({
+        platform: current,
+        rspack: true,
+        relatedModules,
+        ...candidates[0],
+      });
       continue;
     }
     const files = fs.readdirSync(assets).filter((file) => /^app-(?:initial|primary)-.*\.js$/.test(file));
@@ -368,7 +616,14 @@ function main() {
   for (const target of targets) {
     const label = relPath(target.rspack ? target.file : target.path);
     const result = target.rspack ? patchRspackModuleSource(target) : patchSource(target.source);
-    if (result.status === "already-patched") console.log(`  [ok] ${label}: already patched`);
+    if (result.status === "native") {
+      console.log(
+        `  [ok] ${label}: native full-history copy verified ` +
+        `(${result.native.action.action} -> ${result.native.readerModule}.` +
+        `${result.native.readerExport})`,
+      );
+    }
+    else if (result.status === "already-patched") console.log(`  [ok] ${label}: already patched`);
     else if (result.status === "patched") {
       if (!check) {
         fs.writeFileSync(target.rspack ? target.file : target.path,
@@ -396,4 +651,8 @@ module.exports = {
   findTargets,
   validatePatched,
   validateRspackPatched,
+  inspectNativeCopyAction,
+  inspectNativeCopyReader,
+  inspectNativeCopyWiring,
+  inspectNativeRspackCopyPath,
 };

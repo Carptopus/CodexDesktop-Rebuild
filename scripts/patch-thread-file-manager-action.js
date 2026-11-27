@@ -31,6 +31,9 @@ const LEGACY_MARKER = "/* Codex：对话菜单直接显示系统文件管理器�
 const MARKER = "/* Codex：对话菜单通过工作区打开链路显示系统文件管理器入口（v2）。 */";
 const SIDEBAR_MARKER =
   "/* Codex：侧边栏会话菜单对普通目录显示打开入口。 */";
+const AGGREGATOR_MARKER =
+  "/* Codex：Rspack 菜单将工作区直接入口提升到顶层。 */";
+const DIRECT_MENU_SPREAD = "...null==__crFileManagerAction?[]:[__crFileManagerAction],";
 const DIRECT_ACTION_ID = "open-workspace-file-manager-direct";
 const PATCHABLE_SIGNATURES = [
   "localConversation.openTarget.error",
@@ -166,6 +169,64 @@ function hasNativeDirectAction(source) {
   return /id:\s*[`'"](?:open-thread-folder|reveal-thread-folder)[`'"]/.test(
     source,
   );
+}
+
+function rspackOpenWorkspaceReturns(node, source) {
+  return (node.body?.body ?? []).filter((statement) =>
+    statement.type === "ReturnStatement" &&
+    statement.argument != null &&
+    source.slice(statement.argument.start, statement.argument.end)
+      .includes("id:\"open-workspace-in\""),
+  );
+}
+
+function rspackOpenWorkspaceShape(returnNode) {
+  if (returnNode.argument?.type === "ArrayExpression") return "array";
+  if (
+    returnNode.argument?.type === "ObjectExpression" &&
+    objectExpressionProperties(returnNode.argument).has("submenu")
+  ) {
+    return "object";
+  }
+  return null;
+}
+
+function inspectRspackOpenWorkspaceShape(source) {
+  let ast;
+  try {
+    ast = acorn.parse(source, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return null;
+  }
+  const builders = [];
+  walk(ast, (node) => {
+    if (
+      !["FunctionExpression", "ArrowFunctionExpression"].includes(node.type) ||
+      node.params[0]?.type !== "ObjectPattern" ||
+      !["targets", "onOpenInTarget"].every((name) =>
+        node.params[0].properties.some(
+          (property) =>
+            property.type === "Property" && propertyName(property) === name,
+        ),
+      )
+    ) {
+      return;
+    }
+    const returns = rspackOpenWorkspaceReturns(node, source);
+    if (returns.length === 1) {
+      builders.push({
+        node,
+        returnNode: returns[0],
+        shape: rspackOpenWorkspaceShape(returns[0]),
+      });
+    }
+  });
+  if (builders.length !== 1 || builders[0].shape == null) return null;
+  return builders[0];
 }
 
 function parse(source) {
@@ -721,18 +782,24 @@ function patchRspackModuleSource(module) {
             property.type === "Property" && propertyName(property) === name))) {
       return;
     }
-    const returns = node.body?.body?.filter((statement) =>
-      statement.type === "ReturnStatement" &&
-      statement.argument?.type === "ArrayExpression" &&
-      source.slice(statement.argument.start, statement.argument.end)
-        .includes("id:\"open-workspace-in\"")) ?? [];
-    if (returns.length > 0) builders.push({ node, returnNode: returns.at(-1) });
+    const returns = rspackOpenWorkspaceReturns(node, source);
+    if (returns.length > 0) {
+      const returnNode = returns.at(-1);
+      builders.push({
+        node,
+        returnNode,
+        shape: rspackOpenWorkspaceShape(returnNode),
+      });
+    }
   });
   if (builders.length !== 1) {
     return { status: "unexpected-menu-builder-count", count: builders.length, source };
   }
 
-  const [{ node: builder, returnNode }] = builders;
+  const [{ node: builder, returnNode, shape }] = builders;
+  if (shape == null) {
+    return { status: "unexpected-menu-builder-shape", source };
+  }
   const bindings = objectPatternBindings(builder.params[0]);
   const targets = bindings.get("targets");
   const openTarget = bindings.get("onOpenInTarget");
@@ -781,18 +848,23 @@ function patchRspackModuleSource(module) {
   const setData = setDataCalls[0];
   const persistProperty = persistProperties[0];
   const originalItems = source.slice(returnNode.argument.start, returnNode.argument.end);
-  const replacement = [
+  const defaultIcon = shape === "array" ? `${items}[0]?.icon` : `${items}.icon`;
+  const directAction = `{${MARKER}id:\`${DIRECT_ACTION_ID}\`,` +
+    `message:${fileManagerMessageExpression(platform)},` +
+    `icon:${target}?.resolvedIcon??${target}?.icon??${defaultIcon},` +
+    `onSelect:()=>${openTarget}(\`fileManager\`,void 0,void 0,!1)}`;
+  const replacement = shape === "array" ? [
     `let ${target}=${targets}?.find(e=>e.target===\`fileManager\`);`,
     `let ${items}=${originalItems};`,
     `let ${platform}=(globalThis.navigator?.userAgentData?.platform??` +
       `globalThis.navigator?.platform??\`\`).toLowerCase();`,
-    "return[",
-    `{${MARKER}`,
-    `id:\`${DIRECT_ACTION_ID}\`,`,
-    `message:${fileManagerMessageExpression(platform)},`,
-    `icon:${target}?.resolvedIcon??${target}?.icon??${items}[0]?.icon,`,
-    `onSelect:()=>${openTarget}(\`fileManager\`,void 0,void 0,!1)},`,
-    `...${items}]`,
+    `return[${directAction},...${items}]`,
+  ].join("") : [
+    `let ${target}=${targets}?.find(e=>e.target===\`fileManager\`);`,
+    `let ${items}=${originalItems};`,
+    `let ${platform}=(globalThis.navigator?.userAgentData?.platform??` +
+      `globalThis.navigator?.platform??\`\`).toLowerCase();`,
+    `return{__codexFileManagerAction:${directAction},...${items}}`,
   ].join("");
   const edits = [
     {
@@ -821,6 +893,146 @@ function patchRspackModuleSource(module) {
   let next = source;
   for (const edit of edits) {
     next = next.slice(0, edit.start) + edit.replacement + next.slice(edit.end ?? edit.start);
+  }
+  try {
+    acorn.parse(next, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      allowReturnOutsideFunction: true,
+    });
+  } catch (error) {
+    return { status: "parse-failed", phase: "after", error, source };
+  }
+  return { status: "patched", source: next };
+}
+
+function findRspackMenuAggregator(ast) {
+  const candidates = [];
+  walk(ast, (node) => {
+    if (
+      !["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]
+        .includes(node.type) ||
+      node.params[0]?.type !== "ObjectPattern"
+    ) {
+      return;
+    }
+    const bindings = objectPatternBindings(node.params[0]);
+    const openWorkspaceItem = bindings.get("openWorkspaceItem");
+    if (openWorkspaceItem == null) return;
+    walk(node.body, (candidate) => {
+      if (candidate.type !== "ObjectExpression") return;
+      const props = objectExpressionProperties(candidate);
+      const id = props.get("id"), items = props.get("items");
+      if (id?.type === "Literal" && id.value === "window" && items?.type === "ArrayExpression") {
+        candidates.push({ node, openWorkspaceItem, items });
+      }
+    });
+  });
+  return candidates;
+}
+
+function patchRspackMenuAggregatorSource(source) {
+  if (source.includes(AGGREGATOR_MARKER)) {
+    if (source.split(AGGREGATOR_MARKER).length !== 2 || source.split(DIRECT_MENU_SPREAD).length !== 2
+      || !source.includes("__codexFileManagerAction:__crDirect,...__crRest")) {
+      return { status: "incomplete-menu-aggregator-marker", source };
+    }
+    return { status: "already-patched", source };
+  }
+  let ast;
+  try {
+    ast = acorn.parse(source, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      allowReturnOutsideFunction: true,
+    });
+  } catch (error) {
+    return { status: "parse-failed", phase: "before", error, source };
+  }
+
+  const candidates = findRspackMenuAggregator(ast);
+  if (candidates.length !== 1) {
+    return {
+      status: "unexpected-menu-aggregator-count",
+      count: candidates.length,
+      source,
+    };
+  }
+  const [{ node, openWorkspaceItem, items }] = candidates;
+  const declarations = [];
+  walkWithAncestors(node.body, (candidate, ancestors) => {
+    if (
+      candidate.type === "VariableDeclarator" &&
+      candidate.id?.type === "Identifier" &&
+      candidate.init?.type === "Identifier" &&
+      candidate.init.name === openWorkspaceItem
+    ) {
+      declarations.push({
+        declarator: candidate,
+        declaration: ancestors.at(-1),
+      });
+    }
+  });
+  if (
+    declarations.length !== 1 ||
+    declarations[0].declaration?.type !== "VariableDeclaration" ||
+    declarations[0].declaration.declarations.length !== 1
+  ) {
+    return {
+      status: "unexpected-menu-aggregator-declaration",
+      count: declarations.length,
+      source,
+    };
+  }
+  const { declarator, declaration } = declarations[0];
+  const menuVariable = declarator.id.name;
+  const spreads = items.elements.filter((candidate) => {
+    if (candidate?.type !== "SpreadElement") return false;
+    const argument = candidate.argument;
+    return (
+      argument?.type === "ConditionalExpression" &&
+      argument.test?.type === "BinaryExpression" &&
+      argument.test.operator === "==" &&
+      argument.test.left?.type === "Literal" &&
+      argument.test.left.value == null &&
+      argument.test.right?.type === "Identifier" &&
+      argument.test.right.name === menuVariable &&
+      argument.consequent?.type === "ArrayExpression" &&
+      argument.consequent.elements.length === 0 &&
+      argument.alternate?.type === "ArrayExpression" &&
+      argument.alternate.elements.length === 1 &&
+      argument.alternate.elements[0]?.type === "Identifier" &&
+      argument.alternate.elements[0].name === menuVariable
+    );
+  });
+  if (spreads.length !== 1) {
+    return {
+      status: "unexpected-menu-aggregator-spread-count",
+      count: spreads.length,
+      source,
+    };
+  }
+  const [spread] = spreads;
+  const originalSpread = source.slice(spread.start, spread.end);
+  const edits = [
+    {
+      start: declaration.start,
+      end: declaration.end,
+      replacement: `let ${menuVariable}=${openWorkspaceItem},` +
+        `__crFileManagerAction=null;if(null!=${menuVariable}?.` +
+        `__codexFileManagerAction){const{__codexFileManagerAction:` +
+        `__crDirect,...__crRest}=${menuVariable};__crFileManagerAction=` +
+        `__crDirect;${menuVariable}=__crRest}${AGGREGATOR_MARKER};`,
+    },
+    {
+      start: spread.start,
+      end: spread.end,
+      replacement: DIRECT_MENU_SPREAD + originalSpread,
+    },
+  ].sort((left, right) => right.start - left.start);
+  let next = source;
+  for (const edit of edits) {
+    next = next.slice(0, edit.start) + edit.replacement + next.slice(edit.end);
   }
   try {
     acorn.parse(next, {
@@ -882,12 +1094,40 @@ function findTargets(platform) {
         `${candidates.length} module(s), ${ids.size} id(s)`,
       );
     }
+    const shapes = new Set(candidates.map((candidate) => {
+      const inspected = inspectRspackOpenWorkspaceShape(candidate.source);
+      return inspected?.shape ?? "unknown";
+    }));
+    if (shapes.size !== 1 || shapes.has("unknown")) {
+      throw new Error(
+        `[${current}] Rspack workspace menu has inconsistent return shapes: ` +
+        `${[...shapes].join(", ")}`,
+      );
+    }
     rspackTargets.push(...candidates.map((candidate) => ({
       platform: current,
       rspack: true,
       patchKind: "open-menu",
       ...candidate,
     })));
+    if (shapes.has("object")) {
+      const aggregators = findFrontendModules(assets, {
+        all: ["openWorkspaceItem", '"window"', "items:"],
+        test: (source) => findRspackMenuAggregator(parse(source)).length > 0,
+      });
+      if (aggregators.length !== 1) {
+        throw new Error(
+          `[${current}] expected one Rspack menu aggregator, found ` +
+          `${aggregators.length}`,
+        );
+      }
+      rspackTargets.push({
+        platform: current,
+        rspack: true,
+        patchKind: "menu-aggregator",
+        ...aggregators[0],
+      });
+    }
   }
 
   const appInitialTargets = legacyPlatforms.length > 0
@@ -956,7 +1196,9 @@ function main() {
     // 新版的两个补丁可能落在同一 bundle，必须读取上一阶段写入后的内容。
     const source = fs.readFileSync(target.rspack ? target.file : target.path, "utf-8");
     const result =
-      target.rspack
+      target.patchKind === "menu-aggregator"
+        ? patchRspackMenuAggregatorSource(target.source)
+        : target.rspack
         ? patchRspackModuleSource(target)
         : target.patchKind === "sidebar"
         ? patchSidebarSource(source, target.relatedSources)
@@ -1008,6 +1250,7 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  AGGREGATOR_MARKER,
   DIRECT_ACTION_ID,
   LEGACY_MARKER,
   MARKER,
@@ -1015,6 +1258,7 @@ module.exports = {
   findTargets,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  patchRspackMenuAggregatorSource,
   patchRspackModuleSource,
   patchSidebarSource,
   patchSource,
