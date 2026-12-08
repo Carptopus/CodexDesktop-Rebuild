@@ -187,6 +187,17 @@ function inspectNativeCopyReader(modules) {
     }
     for (const entry of exports) {
       const value = entry.value;
+      const legacyHistoryReady =
+        value.includes("isBackgroundSubagentsEnabled:!0");
+      const statefulHistoryReady = [
+        "Conversation history is unavailable",
+        "throwIfAborted",
+        ".watch(",
+        ".promise",
+        ".reject(",
+        ".resolve(",
+        "threadId",
+      ].every((signature) => value.includes(signature));
       if (
         value.includes("parentConversationId") &&
         value.includes("\"unloaded\"") &&
@@ -195,7 +206,7 @@ function inspectNativeCopyReader(modules) {
         value.includes("\"error\"") &&
         value.includes("\"ready\"") &&
         value.includes("throwIfAborted") &&
-        value.includes("isBackgroundSubagentsEnabled:!0")
+        (legacyHistoryReady || statefulHistoryReady)
       ) {
         readers.push({ module, ...entry });
       }

@@ -112,6 +112,160 @@ function inspectUpdater(asarRoot) {
   return { methods, disabled: windowsMethods.length > 0 && windowsMethods.every((method) => method.disabled) };
 }
 
+function normalizeArchiveName(name) {
+  return name.replace(/^[/\\]+/, "").replaceAll("\\", "/");
+}
+
+function findAsarIntegrityMetadata(executable) {
+  const text = executable.toString("latin1");
+  const marker = '[{"file":"resources\\\\';
+  const entries = [];
+  let start = text.indexOf(marker);
+  while (start >= 0) {
+    const end = text.indexOf("]", start);
+    if (end < 0) break;
+    try {
+      const value = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(value) && value.every((item) => item?.file && item?.alg && item?.value)) entries.push(value);
+    } catch {}
+    start = text.indexOf(marker, start + marker.length);
+  }
+  return entries;
+}
+
+function inspectWindowsAsarIntegrity(appDirectory) {
+  const resources = path.join(appDirectory, "resources");
+  const split = fs.existsSync(path.join(resources, "webview.asar"));
+  const names = ["app.asar", ...(split ? ["webview.asar"] : [])];
+  const executableNames = ["Codex.exe", "ChatGPT.exe"].filter((name) =>
+    fs.existsSync(path.join(appDirectory, name)));
+  const owl = fs.existsSync(path.join(appDirectory, "owl-shell-runtime.json")) &&
+    fs.existsSync(path.join(resources, "owl-electron-app.json"));
+  const runtimeName = owl && executableNames.includes("ChatGPT.exe") ? "ChatGPT.exe" : executableNames[0];
+  if (!runtimeName) throw new Error("候选缺少 Windows 运行时可执行文件");
+
+  const buffers = new Map(executableNames.map((name) => [name,
+    fs.readFileSync(path.join(appDirectory, name))]));
+  const runtime = buffers.get(runtimeName);
+  const metadataGroups = findAsarIntegrityMetadata(runtime);
+  const metadata = metadataGroups.length === 1 ? metadataGroups[0] : null;
+  const { computeAsarHeaderHash } = require("./build-from-upstream");
+  const archives = names.map((name) => {
+    const headerSha256 = computeAsarHeaderHash(path.join(resources, name));
+    const expectedFile = `resources/${name}`;
+    const entries = metadata?.filter((item) =>
+      normalizeArchiveName(item.file) === expectedFile) || [];
+    const digest = Buffer.from(headerSha256, "ascii");
+    let runtimeMatches = 0;
+    for (let offset = runtime.indexOf(digest); offset !== -1;
+      offset = runtime.indexOf(digest, offset + digest.length)) runtimeMatches++;
+    const matchedExecutables = executableNames.filter((executableName) =>
+      buffers.get(executableName).includes(digest));
+    const metadataMatches = entries.length === 1 &&
+      entries[0].alg === "SHA256" && entries[0].value === headerSha256;
+    return {
+      name,
+      headerSha256,
+      runtimeExecutable: runtimeName,
+      runtimeMatches,
+      matchedExecutables,
+      metadataMatches,
+      verified: split ? metadataMatches && runtimeMatches === 1 : runtimeMatches === 1,
+    };
+  });
+  return {
+    passed: archives.every((archive) => archive.verified),
+    split,
+    runtimeExecutable: runtimeName,
+    metadataGroupCount: metadataGroups.length,
+    metadata,
+    archives,
+  };
+}
+
+const frontendAssetExtension = /\.(?:js|mjs|css)$/;
+
+function listFrontendAssets(directory) {
+  const files = [];
+  const visit = (current, relative = "") => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const next = path.join(relative, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`前端资源不能经过链接：${path.join(current, entry.name)}`);
+      if (entry.isDirectory()) visit(path.join(current, entry.name), next);
+      else if (entry.isFile() && frontendAssetExtension.test(entry.name)) files.push(normalizeArchiveName(next));
+    }
+  };
+  visit(directory);
+  return files.sort();
+}
+
+function readPackagedFrontend(archive) {
+  const asar = require("@electron/asar");
+  const { header, headerSize } = asar.getRawHeader(archive);
+  const files = [];
+  const visit = (directory, prefix = "") => {
+    for (const [name, node] of Object.entries(directory.files || {})) {
+      const relative = prefix ? `${prefix}/${name}` : name;
+      if (node.files) visit(node, relative);
+      else if (!node.link && frontendAssetExtension.test(name)) {
+        files.push({ name: normalizeArchiveName(relative), node });
+      }
+    }
+  };
+  visit(header.files.webview?.files?.assets || {});
+  files.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  const fd = fs.openSync(archive, "r");
+  try {
+    const dataStart = 8 + headerSize;
+    return files.map(({ name, node }) => {
+      if (node.unpacked) throw new Error(`前端归档不能含 unpacked 资源：${name}`);
+      const content = Buffer.alloc(Number(node.size || 0));
+      if (content.length && fs.readSync(fd, content, 0, content.length,
+        dataStart + Number(node.offset || 0)) !== content.length) {
+        throw new Error(`无法完整读取成品前端资源：${name}`);
+      }
+      return {
+        file: `webview/assets/${name}`,
+        sha256: crypto.createHash("sha256").update(content).digest("hex"),
+      };
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function verifyPackagedFrontend(
+  resources,
+  asarRoot = path.join(root, "src", "win", "_asar"),
+) {
+  const sourceAssets = path.join(asarRoot, "webview", "assets");
+  const sourceFiles = listFrontendAssets(sourceAssets);
+  const split = fs.existsSync(path.join(resources, "webview.asar"));
+  const archive = path.join(resources, split ? "webview.asar" : "app.asar");
+  const packagedManifest = readPackagedFrontend(archive);
+  const packagedFiles = packagedManifest.map((entry) => entry.file);
+  if (JSON.stringify(packagedFiles) !== JSON.stringify(sourceFiles.map((name) => `webview/assets/${name}`))) {
+    throw new Error("成品前端文件集合与已补丁源码不一致");
+  }
+
+  const manifest = [];
+  for (const [index, name] of sourceFiles.entries()) {
+    const source = path.join(sourceAssets, name);
+    const sourceHash = crypto.createHash("sha256").update(fs.readFileSync(source)).digest("hex");
+    if (sourceHash !== packagedManifest[index].sha256) {
+      throw new Error(`成品前端资源与已补丁源码不一致：${name}`);
+    }
+    manifest.push(packagedManifest[index]);
+  }
+  return {
+    passed: true,
+    layout: split ? "split" : "legacy",
+    archive: path.basename(archive),
+    fileCount: manifest.length,
+    manifestSha256: crypto.createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
+  };
+}
+
 function findFilesNamed(directory, expectedName) {
   if (!fs.existsSync(directory)) return [];
   const files = [];
@@ -265,9 +419,7 @@ async function cliHandshake(cli, codexHome) {
 async function inspectOutput(appDirectory, source, reports, directory) {
   const { inspectComponents, inspectDesktop } = require("./windows-runtime-checks");
   const { findUpstreamCodex } = require("./codex-binary-policy");
-  const { computeAsarHeaderHash } = require("./build-from-upstream");
   const resources = path.join(appDirectory, "resources");
-  const asar = path.join(resources, "app.asar");
   const cli = findUpstreamCodex("win", resources, "codex.exe");
   if (!cli || !fs.existsSync(path.join(appDirectory, "Codex.exe"))) throw new Error("产物缺少 launcher 或官方 CLI");
   const cliSource = findUpstreamCodex("win", path.join(root, "src", "win"), "codex.exe");
@@ -278,29 +430,38 @@ async function inspectOutput(appDirectory, source, reports, directory) {
     env: { ...process.env, CODEX_HOME: codexHome }, encoding: "utf8", timeout: 30000, windowsHide: true,
   }).trim();
   const handshake = await cliHandshake(cli, codexHome);
-  const headerHash = computeAsarHeaderHash(asar);
-  const executables = ["Codex.exe", "ChatGPT.exe"].filter((name) => fs.existsSync(path.join(appDirectory, name)));
-  const integrityHashEmbedded = executables.some((name) => fs.readFileSync(path.join(appDirectory, name)).includes(Buffer.from(headerHash)));
+  const asarIntegrity = inspectWindowsAsarIntegrity(appDirectory);
+  const headerHash = asarIntegrity.archives.find((entry) => entry.name === "app.asar").headerSha256;
+  const integrityHashEmbedded = asarIntegrity.passed;
   const signatures = JSON.parse(execFileSync("pwsh", ["-NoProfile", "-Command",
     "$items=@(Get-ChildItem -LiteralPath $env:REBUILD_APP_PATH -Filter '*.exe' -File | ForEach-Object { $s=Get-AuthenticodeSignature -LiteralPath $_.FullName; [pscustomobject]@{file=$_.Name;status=[string]$s.Status} }); ConvertTo-Json -InputObject $items -Compress"],
   { env: { ...process.env, REBUILD_APP_PATH: appDirectory }, encoding: "utf8" }));
   const updater = inspectUpdater(path.join(root, "src", "win", "_asar"));
   const gate = releaseGate(reports.check, reports.apply, updater);
-  let components, desktopSmoke;
+  let components, desktopSmoke, productFrontend;
   try {
+    productFrontend = verifyPackagedFrontend(resources);
     const originalApp = path.join(process.env.CODEX_SYNC_DIR, "win-extract", "app");
     components = await inspectComponents(appDirectory, originalApp, directory);
     desktopSmoke = await inspectDesktop(appDirectory, directory);
-    writeJson(path.join(root, "patch-reports", "runtime-checks.json"), { components, desktopSmoke });
+    writeJson(path.join(root, "patch-reports", "runtime-checks.json"), {
+      asarIntegrity, productFrontend, components, desktopSmoke,
+    });
   } catch (error) {
-    writeJson(path.join(root, "patch-reports", "runtime-checks.json"), { components, desktopSmoke, passed: false, error: error.message, desktopDiagnostic: error.desktopDiagnostic });
+    writeJson(path.join(root, "patch-reports", "runtime-checks.json"), {
+      asarIntegrity, productFrontend, components, desktopSmoke, passed: false,
+      error: error.message, desktopDiagnostic: error.desktopDiagnostic,
+    });
     throw error;
   }
   // 缺少嵌入哈希可能是官方关闭校验，也可能是结构漂移；留诊断，禁止静默晋升。
-  if (!integrityHashEmbedded) { gate.canPromote = false; gate.blocks.push("EXE 中未找到最终 ASAR 哈希，需要核对 runtime 完整性契约"); }
+  if (!integrityHashEmbedded) {
+    gate.canPromote = false;
+    gate.blocks.push("EXE 中的 ASAR 完整性记录与当前归档哈希不一致");
+  }
   return { schemaVersion: 1, upstream: source, cliVersion, cliSha256: await sha256(cli),
-    cliInitialize: handshake, asarHeaderSha256: headerHash, integrityHashEmbedded,
-    signatures, updater, components, desktopSmoke, gate, guiValidated: false };
+    cliInitialize: handshake, asarHeaderSha256: headerHash, asarIntegrity, productFrontend,
+    integrityHashEmbedded, signatures, updater, components, desktopSmoke, gate, guiValidated: false };
 }
 
 async function candidate(options) {
@@ -407,4 +568,11 @@ async function main() {
   else throw new Error("用法：windows-maintenance.js <discover|candidate|verify-release> [--参数 值]");
 }
 if (require.main === module) main().catch((error) => { console.error(`[error] ${error.message}`); process.exitCode = 1; });
-module.exports = { findFilesNamed, requiredChecks, saveCompatibilityEvidence };
+module.exports = {
+  findAsarIntegrityMetadata,
+  findFilesNamed,
+  inspectWindowsAsarIntegrity,
+  requiredChecks,
+  saveCompatibilityEvidence,
+  verifyPackagedFrontend,
+};

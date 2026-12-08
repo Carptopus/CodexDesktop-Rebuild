@@ -32,6 +32,66 @@ test("Rspack 全局与 thread 通知共用250ms窗口，保留 inventory 累计�
   assert.equal(patchRspackSource(result.source).status, "already-patched");
 });
 
+test("Rspack 三段通知保留前置 hook，并让所有 global 非 starting 通知共享刷新窗口", () => {
+  const source = [
+    "function createHandler(e,t,C){",
+    "let nH=()=>C?.()??!0,n2=()=>nH(),rI=!1,",
+    "rE=t=>invalidator(e.queryClient,{queryKey:t},{cancelRefetch:!1}),",
+    'rA=n=>invalidator(e.queryClient,{queryKey:nu.qw,predicate:({queryKey:e})=>e[1]===`installed-inventory`||n&&e[1]===`installed`},{cancelRefetch:!1}),',
+    "rT=debounce(()=>{let e=rI;rI=!1,n2()&&rA(e)},5e3),rv=new Set,nL,nU;",
+    "return n=>{switch(n.method){case`mcpServer/startupStatus/updated`:nH()&&hook(n.params),",
+    "`ready`===n.params.status&&null!=n.params.threadId?(rI=rI||plugin(n.params.name),",
+    "null==nU&&(nU=setTimeout(()=>{nU=void 0,n2()&&(rT(),rE([...nd.ey,t,`mention-discovery`]))},0))):",
+    "`ready`===n.params.status&&rA(plugin(n.params.name)),",
+    "null==n.params.threadId&&`starting`!==n.params.status?rE([...nd.ey,t]):",
+    "null!=n.params.threadId&&`starting`!==n.params.status&&(rv.add(n.params.threadId),",
+    "null==nL&&(nL=setTimeout(()=>{nL=void 0;let n=rv;rv=new Set,n2()&&e.queryClient.invalidateQueries({queryKey:[...nd.ey,t,`thread`],predicate:({queryKey:e})=>n.has(e[2])})},0)));break}}}",
+  ].join("");
+  const result = patchRspackSource(source);
+  assert.equal(result.status, "patched", result.reason);
+  assert.equal(patchRspackSource(result.source).status, "already-patched");
+  assert.match(result.source, /nH\(\)&&hook\(n\.params\),\([`"]ready[`"]===/);
+
+  const calls = [], timers = [];
+  let hooks = 0;
+  const invalidator = (client, filters) => calls.push({ client, filters });
+  const factory = Function("invalidator", "debounce", "plugin", "nd", "hook", "nu", "setTimeout",
+    `${result.source};return createHandler`)(
+    invalidator,
+    callback => callback,
+    name => name,
+    { ey: ["mcp"] },
+    () => { hooks++; },
+    { qw: ["plugins"] },
+    (callback, delay) => {
+      const timer = { callback, delay };
+      timers.push(timer);
+      return timer;
+    },
+  );
+  const listener = factory({
+    queryClient: { invalidateQueries: filters => calls.push({ client: "thread", filters }) },
+  }, "local", () => true);
+  const notify = (threadId, status = "ready") => listener({
+    method: "mcpServer/startupStatus/updated", params: { name: "plugin-a", status, threadId },
+  });
+
+  notify("thread-a"); notify(null);
+  assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
+  timers.find(timer => timer.delay === 250).callback();
+  assert.equal(hooks, 2);
+  assert.equal(calls.filter(call => call.filters?.queryKey?.at(-1) === "toolsAndAuthOnly").length, 1);
+  assert.equal(calls.filter(call => call.filters?.refetchType === "none").length, 1);
+
+  calls.length = 0; timers.length = 0;
+  notify(null, "failed"); notify(null, "cancelled");
+  assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
+  timers.find(timer => timer.delay === 250).callback();
+  assert.equal(calls.filter(call => call.filters?.queryKey?.at(-1) === "toolsAndAuthOnly").length, 1);
+  assert.equal(calls.some(call => call.filters?.queryKey?.[0] === "plugins"), false,
+    "非 ready global 通知不应额外刷新 installed inventory");
+});
+
 test("Rspack 保留新版 inventory 防抖回调和卸载取消", () => {
   const source = rspackFixture
     .replace("};return n=>", "},deferred=debounce(()=>{let name=n8;n8=!1,nH&&(C?.()??!0)&&n7(name)},5e3);function dispose(){deferred.cancel()}return n=>")

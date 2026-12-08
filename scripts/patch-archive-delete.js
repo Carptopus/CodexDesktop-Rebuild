@@ -941,6 +941,88 @@ function parseRspackModule(module) {
   });
 }
 
+// 26.1201 将单条/项目/全部删除合并为 selection，并把批处理移至主进程。
+// 只在 UI、管理器、服务及其真实导出调用全部连通时接受这条原生路径。
+function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
+  const uiAst = parseRspackModule(ui);
+  const calls = (root, name) => nodes(root, n => n.type === "CallExpression" &&
+    memberName(n.callee?.type === "SequenceExpression" ? n.callee.expressions.at(-1) : n.callee) === name);
+  const screens = nodes(uiAst, n => n.type === "FunctionDeclaration").filter(fn => {
+    const callbacks = nodes(fn, n => n.type === "ArrowFunctionExpression" &&
+      calls(n, "deleteArchivedConversations").length === 1);
+    if (callbacks.length !== 1) return false;
+    const bindings = bindingNames(fn, callbacks[0]);
+    const configs = nodes(fn, n => n.type === "ObjectExpression" &&
+      bindings.includes(objectProperty(n, "mutationFn")?.value?.name));
+    if (configs.length !== 1) return false;
+    const mutations = nodes(fn, n => n.type === "CallExpression" && n.arguments.includes(configs[0]));
+    const handles = mutations.flatMap(n => bindingNames(fn, n));
+    const confirms = nodes(fn, n => n.type === "Property" && key(n.key) === "onConfirm")
+      .map(n => functionForBinding(fn, n.value.name)).filter(Boolean)
+      .filter(confirm => calls(confirm, "mutate").filter(call => handles.includes(call.callee.object?.name)).length === 2);
+    if (confirms.length !== 1) return false;
+    const confirm = confirms[0];
+    // 同一确认入口同时提交 all、项目 ID 数组与单条 ID 数组。
+    const mutate = calls(confirm, "mutate");
+    return mutate.some(n => literal(n.arguments[0]) === "all") &&
+      mutate.some(n => n.arguments[0]?.type === "ConditionalExpression" &&
+        n.arguments[0].alternate?.type === "ArrayExpression") &&
+      inspectCurrentArchiveRowLink(uiAst, fn, inspectArchiveRowFunctions(uiAst, ui.source, true)).length === 1 &&
+      nodes(fn, n => n.type === "Property" && key(n.key) === "kind" && literal(n.value) === "all").length === 1;
+  });
+  if (screens.length !== 1) return null;
+  const managerAst = parseRspackModule(manager);
+  const methods = nodes(managerAst, n => n.type === "MethodDefinition" &&
+    key(n.key) === "deleteArchivedConversations" && n.kind === "method");
+  if (methods.length !== 1 || calls(methods[0], "deleteArchivedThreads").length !== 1 ||
+    calls(methods[0], "handleThreadDeletion").length !== 1) return null;
+  if (!nodes(managerAst, n => n.type === "FunctionDeclaration" || n.type === "FunctionExpression" ||
+    n.type === "ArrowFunctionExpression").some(handlesDeletedNotification)) return null;
+  const runtimeMethods = nodes(parseRspackModule(runtime), n => n.type === "Property" && key(n.key) === "deleteArchivedThreads");
+  if (runtimeMethods.length !== 1) return null;
+  const runtimeCalls = calls(runtimeMethods[0], "deleteArchivedThreads");
+  if (runtimeCalls.length !== 1 || !objectProperty(runtimeCalls[0].arguments[0], "selection") ||
+    !objectProperty(runtimeCalls[0].arguments[0], "hostId") ||
+    !nodes(runtimeMethods[0], n => n.type === "MemberExpression" && memberName(n) === "threadArchive").length) return null;
+
+  const mains = mainSources.map(source => ({ source, ast: acorn.parse(source, { ecmaVersion: "latest", sourceType: "script" }) }));
+  const batches = mains.flatMap(main => nodes(main.ast, n => n.type === "FunctionDeclaration" &&
+    calls(n, "sendAppServerRequest").some(c => literal(c.arguments[0]) === "thread/delete") &&
+    calls(n, "listThreads").some(c => archiveStaticBoolean(objectProperty(c.arguments[0], "archived")?.value) === true))
+    .map(fn => ({ ...main, fn })));
+  if (batches.length !== 1) return null;
+  const batch = batches[0];
+  const moduleOwners = nodes(batch.ast, n => n.type === "Property" && n.value?.type === "FunctionExpression" &&
+    n.start < batch.fn.start && n.end > batch.fn.end);
+  if (moduleOwners.length !== 1) return null;
+  const exports = nodes(moduleOwners[0].value.body, n => n.type === "Property" &&
+    n.value?.type === "ArrowFunctionExpression" && n.value.body?.name === batch.fn.id.name);
+  if (exports.length !== 1) return null;
+  const exportName = key(exports[0].key), moduleId = key(moduleOwners[0].key);
+  const services = mains.flatMap(main => nodes(main.ast, n => n.type === "MethodDefinition" && key(n.key) === "deleteArchivedThreads")
+    .map(method => ({ ...main, method })));
+  if (services.length !== 1) return null;
+  const service = services[0];
+  const serviceClasses = nodes(service.ast, n => n.type === "ClassDeclaration" &&
+    n.start < service.method.start && n.end > service.method.end);
+  if (serviceClasses.length !== 1 || !nodes(service.ast, n => n.type === "AssignmentExpression" &&
+    memberName(n.left) === "threadArchive" && n.left.object?.type === "ThisExpression" &&
+    n.right?.type === "NewExpression" && n.right.callee?.name === serviceClasses[0].id.name).length ||
+    !nodes(service.ast, n => n.type === "Property" && key(n.key) === "threadArchive" &&
+      memberName(n.value) === "threadArchive" && n.value.object?.type === "ThisExpression").length) return null;
+  const helperCalls = calls(service.method, exportName);
+  if (helperCalls.length !== 1 || !objectProperty(helperCalls[0].arguments[0], "appServer") ||
+    !objectProperty(helperCalls[0].arguments[0], "selection")) return null;
+  const receiver = helperCalls[0].callee.type === "SequenceExpression"
+    ? helperCalls[0].callee.expressions.at(-1).object?.name : helperCalls[0].callee.object?.name;
+  // 编译器的 (0, namespace.export) 调用也必须指向导出所在的真实 webpack 模块。
+  if (!nodes(service.ast, n => n.type === "VariableDeclarator" && n.id?.name === receiver &&
+    n.init?.type === "CallExpression" && String(literal(n.init.arguments[0])) === String(moduleId)).length) return null;
+  if (!calls(service.method, "notifyAutomationRunsUpdated").length) return null;
+  return { mutationFunction: screens[0].id.name, rowFunction: inspectArchiveRowFunctions(uiAst, ui.source, true)[0].id.name,
+    deleteProps: 1, selection: true, batchFunction: batch.fn.id.name, exportName, moduleId };
+}
+
 function hasRspackRuntimeDelete(module) {
   const ast = parseRspackModule(module);
   return nodes(ast, node =>
@@ -992,7 +1074,10 @@ function locateRspackArchiveArtifacts(assetsDir) {
       return false;
     }
   });
-  return { providerTargets, uiTargets, runtimeTargets, managerTargets };
+  const selectionUi = modules.filter(module => module.source.includes("DataControlsSettings") && module.source.includes("deleteArchivedConversations"));
+  const selectionManager = modules.filter(module => /deleteArchivedConversations\([^)]*\)\{/.test(module.source));
+  const selectionRuntime = modules.filter(module => module.source.includes("Archived chat deletion is unavailable") && module.source.includes("selection:"));
+  return { providerTargets, uiTargets, runtimeTargets, managerTargets, selectionUi, selectionManager, selectionRuntime };
 }
 
 function patchRspackArchiveProviders(assetsDir, providerTargets, isCheck) {
@@ -1067,7 +1152,16 @@ function inspectRspackNativeArchiveDelete({ uiTargets, runtimeTargets, managerTa
 function patchRspackArchivePlatform(platform, isCheck) {
   const assetsDir = path.join(SRC_DIR, platform, "_asar", "webview", "assets");
   const artifacts = locateRspackArchiveArtifacts(assetsDir);
-  const native = inspectRspackNativeArchiveDelete(artifacts);
+  let native;
+  if (artifacts.selectionUi.length === 1 && artifacts.selectionManager.length === 1 && artifacts.selectionRuntime.length === 1) {
+    const mainSources = listBuildBundles().filter(bundle => bundle.platform === platform)
+      .map(bundle => fs.readFileSync(bundle.path, "utf8"))
+      .filter(source => source.includes("deleteArchivedThreads") || source.includes("missingRolloutRecovery"));
+    native = inspectSelectionArchiveDelete(artifacts.selectionUi[0], artifacts.selectionManager[0], artifacts.selectionRuntime[0], mainSources);
+    if (!native) throw new Error("Rspack selection 归档删除跨进程链路未通过完整校验");
+  } else {
+    native = inspectRspackNativeArchiveDelete(artifacts);
+  }
   console.log(`  [layer 0] ${platform}: Rspack archived lists query all model providers`);
   const providerResult = patchRspackArchiveProviders(assetsDir, artifacts.providerTargets, isCheck);
   console.log(
@@ -1196,6 +1290,8 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  inspectSelectionArchiveDelete,
+  locateRspackArchiveArtifacts,
   analyzeArchivedListProviders,
   hasNativeArchiveDelete,
   inspectNativeArchiveDelete,

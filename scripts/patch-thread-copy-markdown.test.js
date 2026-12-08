@@ -254,7 +254,7 @@ test("Rspack 复制动作在强制加载后直接使用经导出关系定位的�
   );
 });
 
-function createNativeCopyFixture({ force = "!0", reader = true } = {}) {
+function createNativeCopyFixture({ force = "!0", reader = "legacy" } = {}) {
   const action = "const copy=function({scope:s,conversationId:id,hostId:host," +
     "threadAccess:access,parentConversationId:parent,getMarkdown:render,intl:i}){" +
     "let controller=new AbortController,{signal}=controller;(async()=>{" +
@@ -270,13 +270,29 @@ function createNativeCopyFixture({ force = "!0", reader = true } = {}) {
     "s.get(toasts).success(i.formatMessage(successMessage))})().catch(()=>{" +
     "s.get(toasts).danger(i.formatMessage(errorMessage),{errorAnalytics:{toastId:" +
     `'${ERROR_ID}'}})})}`;
-  const readerSource = reader
-    ? "n.d(t,{},{dl:async function(e,{conversationId:t,hostId:n,parentConversationId:i},o){" +
+  const legacyReaderSource =
+    "n.d(t,{},{dl:async function(e,{conversationId:t,hostId:n,parentConversationId:i},o){" +
       "o.throwIfAborted();const states=[\"unloaded\",\"missing\",\"unavailable\",\"error\",\"ready\"];" +
       "if(\"missing\"===states[1]||\"unavailable\"===states[2]||\"error\"===states[3])" +
       "throw Error(\"Conversation history is unavailable\");" +
       "return render(e,{conversationId:t,hostId:n,signal:o,isBackgroundSubagentsEnabled:!0})}})"
-    : "n.d(t,{},{dl:async function(e){return e}})";
+  const statefulReaderSource =
+    "n.d(t,{},{dl:async function(e,{conversationId:t,hostId:n,parentConversationId:i},o){" +
+    "let l;o.throwIfAborted();let u=null==i?[t]:[t,i],d={hostId:n,threadId:t},c=deferred()," +
+    "p=e.watch(({get:e})=>{let t=e(state,d),r=e(detail,d);e(meta,d);" +
+    "let i=null!=t&&null!=r&&\"unloaded\"!==r.kind;for(let t of u){" +
+    "let r={hostId:n,threadId:t},a=e(kind,r);" +
+    "if(\"missing\"===a||\"unavailable\"===a||\"error\"===a)return void c.reject(Error(\"Conversation history is unavailable\"));" +
+    "\"ready\"===a&&e(content,r)||(i=!1)}i&&c.resolve(void 0)})," +
+    "h=()=>c.reject(o.reason);o.addEventListener(\"abort\",h,{once:!0});" +
+    "try{o.throwIfAborted(),await c.promise,o.throwIfAborted()," +
+    "l=render(e,{conversationId:t,hostId:n,signal:o})}" +
+    "finally{p(),o.removeEventListener(\"abort\",h)}return l}})";
+  const readerSource = reader === "stateful"
+    ? statefulReaderSource
+    : reader
+      ? legacyReaderSource
+      : "n.d(t,{},{dl:async function(e){return e}})";
   const wiring = "var reader=n(\"R\");const config={getMarkdown:(fallback??" +
     "((t,n)=>(0,reader.dl)(root,{conversationId:\"thread\",hostId:\"local\"," +
     "parentConversationId:n},t)))};";
@@ -301,6 +317,15 @@ test("26.1120 原生复制动作与默认完整历史 reader 通过正向校验"
   assert.equal(result.source, target.source);
 });
 
+test("26.1201 原生复制动作与 thread/parent ready reader 通过正向校验", () => {
+  const target = createNativeCopyFixture({ reader: "stateful" });
+  const native = inspectNativeRspackCopyPath(target);
+  assert.equal(native.readerModule, "R");
+  assert.equal(native.readerExport, "dl");
+  assert.equal(native.wiringModule, "C");
+  assert.equal(patchRspackModuleSource(target).status, "native");
+});
+
 test("原生校验不把缺少 force 或完整历史 reader 的结构误判为通过", () => {
   const noForce = createNativeCopyFixture({ force: "!1" });
   assert.equal(inspectNativeRspackCopyPath(noForce), null);
@@ -308,6 +333,10 @@ test("原生校验不把缺少 force 或完整历史 reader 的结构误判为�
 
   const noReader = createNativeCopyFixture({ reader: false });
   assert.equal(inspectNativeRspackCopyPath(noReader), null);
+
+  const noReadyGate = createNativeCopyFixture({ reader: "stateful" });
+  noReadyGate.chunkSource = noReadyGate.chunkSource.replace('"ready"===a&&', "");
+  assert.equal(inspectNativeRspackCopyPath(noReadyGate), null);
 });
 
 test("check 模式定位单一原生入口，未改变输入内容", () => {

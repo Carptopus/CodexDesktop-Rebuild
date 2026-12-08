@@ -48,34 +48,38 @@ async function main() {
     }
   } else if (["--asar", "--source-asar"].includes(args[0]) && args.length === 2) {
     const asar = await import("@electron/asar");
-    const files = asar.listPackage(args[1]);
+    const splitWebview = path.join(path.dirname(args[1]), "webview.asar");
+    const archive = path.basename(args[1]) === "app.asar" && fs.existsSync(splitWebview)
+      ? splitWebview : args[1];
+    const readEntry = file => asar.extractFile(archive, file.replace(/^[/\\]/, "")).toString("utf8");
+    const files = asar.listPackage(archive);
     const virtual = { files: files.map(file => file.replace(/^[/\\]/, ""))
       .filter(file => /^webview[/\\]assets[/\\].*\.js$/.test(file)),
-      readFile: file => asar.extractFile(args[1], file).toString() };
+      readFile: readEntry };
     if (isRspackFrontend(virtual)) {
       rspack = findRspackSidebarTarget(virtual);
       source = rspack.source;
-      origin = `${args[1]}:${rspack.file}#${rspack.id}`;
+      origin = `${archive}:${rspack.file}#${rspack.id}`;
       if (args[0] === "--asar") {
         assert.ok(source.includes(MARKER), "成品 ASAR 必须已包含额度补丁");
         assert.ok(rspack.chunkSource.includes(`from "../${MODULE}"`), "真实分块必须导入根目录渲染模块");
-        const embedded = asar.extractFile(args[1], `webview\\assets\\${MODULE}`).toString();
+        const embedded = readEntry(path.join("webview", "assets", MODULE));
         assert.equal(embedded.replace(/\r\n/g, "\n"), fs.readFileSync(rendererPath, "utf8").replace(/\r\n/g, "\n"));
         rendererUrl = `data:text/javascript;base64,${Buffer.from(embedded).toString("base64")}`;
       }
     } else {
     const candidates = files.filter(name => /app-(?:primary|initial)-[^/\\]+\.js$/.test(name));
-    const matches = candidates.map(name => ({ name, source: asar.extractFile(args[1], name.replace(/^[/\\]/, "")).toString() }))
+    const matches = candidates.map(name => ({ name, source: readEntry(name) }))
       .filter(file => isSidebarSignature(file.source));
     const entry = unique(matches, "真实侧栏 Bundle");
     source = entry.source;
     if (!source.includes("/wham/usage")) {
       const initial = unique(files.filter(name => /app-initial-[^/\\]+\.js$/.test(name)), "共享账户额度 Bundle");
-      relatedSources = [{ name: path.basename(initial), source: asar.extractFile(args[1], initial.replace(/^[/\\]/, "")).toString() }];
+      relatedSources = [{ name: path.basename(initial), source: readEntry(initial) }];
     }
-    origin = `${args[1]}:${entry.name}`;
+    origin = `${archive}:${entry.name}`;
     if (args[0] === "--asar" && source.includes(MARKER)) {
-      const embedded = asar.extractFile(args[1], path.join(path.dirname(entry.name), MODULE).replace(/^[/\\]/, "")).toString();
+      const embedded = readEntry(path.join(path.dirname(entry.name), MODULE));
       // Git 在 Windows 构建机可能检出 CRLF；校验源码内容后直接执行成品模块。
       assert.equal(embedded.replace(/\r\n/g, "\n"), fs.readFileSync(rendererPath, "utf8").replace(/\r\n/g, "\n"), "候选渲染模块与当前源码不一致");
       rendererUrl = `data:text/javascript;base64,${Buffer.from(embedded).toString("base64")}`;

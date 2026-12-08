@@ -175,18 +175,30 @@ function rspackOpenWorkspaceReturns(node, source) {
   return (node.body?.body ?? []).filter((statement) =>
     statement.type === "ReturnStatement" &&
     statement.argument != null &&
-    source.slice(statement.argument.start, statement.argument.end)
-      .includes("id:\"open-workspace-in\""),
+    (
+      source.slice(statement.argument.start, statement.argument.end)
+        .includes("id:\"open-workspace-in\"") ||
+      (
+        source.slice(statement.argument.start, statement.argument.end)
+          .includes("...__crOpenWorkspaceItems") &&
+        source.slice(node.start, node.end).includes(MARKER)
+      )
+    ),
   );
 }
 
 function rspackOpenWorkspaceShape(returnNode) {
   if (returnNode.argument?.type === "ArrayExpression") return "array";
   if (
-    returnNode.argument?.type === "ObjectExpression" &&
-    objectExpressionProperties(returnNode.argument).has("submenu")
+    returnNode.argument?.type === "ObjectExpression"
   ) {
-    return "object";
+    const properties = objectExpressionProperties(returnNode.argument);
+    if (
+      properties.has("submenu") ||
+      properties.has("__codexFileManagerAction")
+    ) {
+      return "object";
+    }
   }
   return null;
 }
@@ -1068,6 +1080,28 @@ function selectTargets(bundles) {
   });
 }
 
+function selectRspackMenuAggregatorTargets(platform, workspaceCopies, aggregators) {
+  const aggregatorIds = new Set(
+    aggregators.map((candidate) => candidate.id),
+  );
+  if (
+    aggregators.length !== workspaceCopies.length ||
+    aggregatorIds.size !== 1
+  ) {
+    throw new Error(
+      `[${platform}] expected Rspack menu aggregator copies matching ` +
+      `${workspaceCopies.length} workspace implementation(s), found ` +
+      `${aggregators.length} module(s), ${aggregatorIds.size} id(s)`,
+    );
+  }
+  return aggregators.map((aggregator) => ({
+    platform,
+    rspack: true,
+    patchKind: "menu-aggregator",
+    ...aggregator,
+  }));
+}
+
 function findTargets(platform) {
   const requested = platform ? [platform] : PLATFORMS.filter((item) =>
     fs.existsSync(path.join(SRC_DIR, item, "_asar", "webview", "assets")));
@@ -1094,14 +1128,20 @@ function findTargets(platform) {
         `${candidates.length} module(s), ${ids.size} id(s)`,
       );
     }
-    const shapes = new Set(candidates.map((candidate) => {
+    const shapesByCandidate = candidates.map((candidate) => {
       const inspected = inspectRspackOpenWorkspaceShape(candidate.source);
-      return inspected?.shape ?? "unknown";
-    }));
+      return {
+        candidate,
+        shape: inspected?.shape ?? "unknown",
+      };
+    });
+    const shapes = new Set(shapesByCandidate.map(({ shape }) => shape));
     if (shapes.size !== 1 || shapes.has("unknown")) {
       throw new Error(
-        `[${current}] Rspack workspace menu has inconsistent return shapes: ` +
-        `${[...shapes].join(", ")}`,
+        `[${current}] Rspack workspace menu has inconsistent return ` +
+        `shapes: ${shapesByCandidate.map(({ candidate, shape }) =>
+          `${path.basename(candidate.file)}#${candidate.id}:${shape}`)
+          .join(", ")}`,
       );
     }
     rspackTargets.push(...candidates.map((candidate) => ({
@@ -1115,18 +1155,11 @@ function findTargets(platform) {
         all: ["openWorkspaceItem", '"window"', "items:"],
         test: (source) => findRspackMenuAggregator(parse(source)).length > 0,
       });
-      if (aggregators.length !== 1) {
-        throw new Error(
-          `[${current}] expected one Rspack menu aggregator, found ` +
-          `${aggregators.length}`,
-        );
-      }
-      rspackTargets.push({
-        platform: current,
-        rspack: true,
-        patchKind: "menu-aggregator",
-        ...aggregators[0],
-      });
+      rspackTargets.push(...selectRspackMenuAggregatorTargets(
+        current,
+        candidates,
+        aggregators,
+      ));
     }
   }
 
@@ -1258,9 +1291,11 @@ module.exports = {
   findTargets,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  inspectRspackOpenWorkspaceShape,
   patchRspackMenuAggregatorSource,
   patchRspackModuleSource,
   patchSidebarSource,
   patchSource,
+  selectRspackMenuAggregatorTargets,
   selectTargets,
 };

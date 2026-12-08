@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
 const { patchSettings } = require("./patch-reading-layout");
 
@@ -110,4 +111,22 @@ test("26.1120 使用 entry 的原生设置行可唯一注入阅读设置", () =>
 test("26.1120 原生设置行不唯一时明确失败", () => {
   assert.throws(() => patchSettings(settingsSource({ duplicateRow: true })),
     /原生外观设置行 数量异常（2）/);
+});
+
+test("26.1201 使用原生设置行要求的 entry 渲染本地标题", () => {
+  const source = settingsSource().split("function Font()")[0].replace(
+    "children:[null]", 'children:[(0,e.jsx)(L.GC,{entry:prefs.contrast,size:"compact",control:intl.formatMessage({id:"contrast"})})]',
+  ).replace("return(0,e.jsx)(Card", "const intl=(0,x.A)();return(0,e.jsx)(Card");
+  const patched = patchSettings(source);
+  assert.equal(patchSettings(patched), patched);
+  const context = {
+    e: { jsx: (component, props) => component(props) },
+    L: { GC: props => props },
+  };
+  const row = vm.runInNewContext(patched.slice(patched.indexOf("\n") + 1)
+    + '\n__CodexRebuildReadingRow({label:"正文宽度",description:"说明",control:42})', context);
+  assert.equal(row.entry.title.localizedText, "正文宽度");
+  assert.equal(row.anchored, false);
+  assert.equal(row.description, "说明");
+  assert.equal(row.control, 42);
 });

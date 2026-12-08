@@ -312,7 +312,103 @@ function verifyTimeline(target) {
   return true;
 }
 
-function verifyMcp(target) {
+function verifyMcpThreePart(target) {
+  const result = mcp.patchRspackSource(target.source);
+  assert.equal(result.status, "already-patched");
+  const source = result.source, ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  const branch = nodes(ast, node => node.type === "SwitchCase" && has(source, node, mcp.MARKER))[0];
+  assert.ok(branch);
+  const listener = nodes(ast, node => ["ArrowFunctionExpression", "FunctionExpression"].includes(node.type) &&
+    node.start < branch.start && node.end > branch.end)
+    .sort((left, right) => left.end - left.start - (right.end - right.start))[0];
+  assert.ok(listener);
+  const branchText = text(source, branch);
+  const switchGuard = /^\([^)]*\)=>\{if\(([A-Za-z_$][\w$]*)\)switch/
+    .exec(text(source, listener))?.[1];
+  const hook = /^case"mcpServer\/startupStatus\/updated":([A-Za-z_$][\w$]*)\(\)&&([A-Za-z_$][\w$]*)\?\./
+    .exec(branchText);
+  const active = /;([A-Za-z_$][\w$]*)\(\)&&/.exec(branchText);
+  const helper = /__codexReady&&([A-Za-z_$][\w$]*)\(\)/.exec(branchText);
+  const threadSet = /([A-Za-z_$][\w$]*)\.add\(/.exec(branchText)?.[1];
+  const helperImport = /\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(n\.params\.name\)/
+    .exec(branchText);
+  const inventoryState = /([A-Za-z_$][\w$]*)=\1\|\|/.exec(branchText)?.[1];
+  const readyTimer = /([A-Za-z_$][\w$]*)\?\?=setTimeout/.exec(branchText)?.[1];
+  const threadTimer = /null==([A-Za-z_$][\w$]*)&&\([A-Za-z_$][\w$]*=setTimeout/
+    .exec(branchText)?.[1];
+  const refresh = /([A-Za-z_$][\w$]*)\(\[\.\.\.([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*),`toolsAndAuthOnly`\]\)/
+    .exec(branchText);
+  const globalHelper = /\.params\.status&&([A-Za-z_$][\w$]*)\(\(0,/.exec(branchText);
+  const queryClient = /([A-Za-z_$][\w$]*)\.queryClient\.invalidateQueries/
+    .exec(branchText)?.[1];
+  assert.ok(switchGuard && hook && active && helper && threadSet && helperImport && globalHelper &&
+    inventoryState && readyTimer && threadTimer && refresh && queryClient);
+  const calls = [], timers = [];
+  let hookCalls = 0;
+  const recordInventory = name => calls.push(["inventory", name]);
+  const context = vm.createContext({
+    [hook[1]]: () => { hookCalls++; return true; },
+    [hook[2]]: () => { hookCalls++; },
+    [switchGuard]: true,
+    [active[1]]: () => true,
+    [helper[1]]: recordInventory,
+    [globalHelper[1]]: recordInventory,
+    [threadSet]: new Set(),
+    __codexMcpThreadReadyPending: false,
+    [helperImport[1]]: { [helperImport[2]]: name => name },
+    [refresh[2]]: { [refresh[3]]: ["mcp"] },
+    [refresh[4]]: "local",
+    [refresh[1]]: (queryKey) => calls.push(["refresh", { queryKey }]),
+    [queryClient]: {
+      queryClient: {
+        invalidateQueries: options => calls.push(["invalidate", options]),
+      },
+    },
+    [inventoryState]: undefined,
+    [readyTimer]: undefined,
+    [threadTimer]: undefined,
+    setTimeout: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
+  });
+  vm.runInContext(`globalThis.listener=(${text(source, listener)});`, context);
+  const notify = (threadId, name = "plugin") => context.listener({
+    method: "mcpServer/startupStatus/updated", params: { threadId, name, status: "ready" },
+  });
+  const notifyStatus = (threadId, status, name = "plugin") => context.listener({
+    method: "mcpServer/startupStatus/updated", params: { threadId, name, status },
+  });
+  notify("thread-a"); notify(null);
+  assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
+  assert.equal(timers.filter(timer => timer.delay === 0).length, 1);
+  assert.equal(hookCalls, 4);
+  timers.find(timer => timer.delay === 250).callback();
+  assert.deepEqual(calls.filter(call => call[0] === "inventory"), [
+    ["inventory", "plugin"], ["inventory", undefined],
+  ]);
+  assert.equal(calls.filter(call => call[1]?.queryKey?.at(-1) === "toolsAndAuthOnly").length, 1);
+  assert.ok(calls.some(call => call[0] === "refresh" &&
+    call[1].queryKey?.at(-1) === "mention-discovery"));
+  const full = calls.find(call => call[1]?.refetchType === "none")[1];
+  assert.equal(full.predicate({ queryKey: ["mcp", "local", "full"] }), true);
+  assert.equal(full.predicate({ queryKey: ["mcp", "local", "thread", "a", "full"] }), false);
+  timers.find(timer => timer.delay === 0).callback();
+  const thread = calls.find(call => call[1]?.queryKey?.at(-1) === "thread")?.[1];
+  assert.ok(thread);
+  assert.equal(thread.predicate({ queryKey: ["mcp", "local", "thread", "thread-a", "full"] }), true);
+  assert.equal(thread.predicate({ queryKey: ["mcp", "local", "thread", "thread-b", "full"] }), false);
+
+  calls.length = 0; timers.length = 0;
+  notifyStatus(null, "failed"); notifyStatus(null, "cancelled");
+  assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
+  timers.find(timer => timer.delay === 250).callback();
+  assert.equal(calls.filter(call => call[0] === "refresh" &&
+    call[1].queryKey?.at(-1) === "toolsAndAuthOnly").length, 1,
+  "failed/cancelled 的 global 非 starting 通知仍必须进入轻量刷新限流");
+  assert.equal(calls.some(call => call[0] === "inventory"), false,
+    "非 ready global 通知不得额外刷新 inventory");
+  return true;
+}
+
+function verifyMcpLegacy(target) {
   const result = mcp.patchRspackSource(target.source);
   assert.equal(result.status, "already-patched");
   const source = result.source, ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
@@ -374,6 +470,17 @@ function verifyMcp(target) {
   assert.equal(full.predicate({ queryKey: ["mcp", "local", "full"] }), true);
   assert.equal(full.predicate({ queryKey: ["mcp", "local", "thread", "a", "full"] }), false);
   return true;
+}
+
+function verifyMcp(target) {
+  const result = mcp.patchRspackSource(target.source);
+  assert.equal(result.status, "already-patched");
+  const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
+  const branch = nodes(ast, node => node.type === "SwitchCase" && has(result.source, node, mcp.MARKER))[0];
+  assert.ok(branch);
+  const threePartHook = /^case[`"]mcpServer\/startupStatus\/updated[`"]:([A-Za-z_$][\w$]*)\(\)&&([A-Za-z_$][\w$]*)\?\./
+    .test(text(result.source, branch));
+  return threePartHook ? verifyMcpThreePart(target) : verifyMcpLegacy(target);
 }
 
 function moduleRequire(target, state) {
@@ -459,6 +566,7 @@ async function verifyFastRequest(target) {
   const [requestContext, requestHost] = requestFunction.params.map(param => param.name);
   assert.ok(requestContext && requestHost, "Fast 请求函数参数结构未知");
   let authMethod, requirements = 0;
+  const cachesRequirements = requestFunction.params.length === 2 && exported.value.includes("query.setData");
   const roles = new Map();
   const bindImport = (pattern, methods, label) => {
     const local = pattern.exec(source)?.[1];
@@ -475,25 +583,28 @@ async function verifyFastRequest(target) {
       requirements++;
       return { access: { fast: false, ultrafast: false } };
     },
+    b9: "requirements",
   }, "service tier requirements import");
   bindImport(/\(0,([A-Za-z_$][\w$]*)\.W6\)\([A-Za-z_$][\w$]*\)/, {
     W6: value => value.access,
   }, "service tier access import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.E_\)\(/, {
-    E_: (...args) => args.at(-1),
-  }, "service tier result import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.qh\)\(/, {
-    qh: (_value, fallback) => fallback,
-  }, "service tier config import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.ig\)\(/, {
-    ig: async () => ({ config: {} }),
-  }, "service tier config loader import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.Y\$\)\(/, {
-    Y$: () => ({ service_tier: {}, model: "fixture" }),
-  }, "service tier model config import");
-  bindImport(/return ([A-Za-z_$][\w$]*)\.v\.error/, {
-    v: { error() {} },
-  }, "service tier logger import");
+  if (!cachesRequirements) {
+    bindImport(/\(0,([A-Za-z_$][\w$]*)\.E_\)\(/, {
+      E_: (...args) => args.at(-1),
+    }, "service tier result import");
+    bindImport(/\(0,([A-Za-z_$][\w$]*)\.qh\)\(/, {
+      qh: (_value, fallback) => fallback,
+    }, "service tier config import");
+    bindImport(/\(0,([A-Za-z_$][\w$]*)\.ig\)\(/, {
+      ig: async () => ({ config: {} }),
+    }, "service tier config loader import");
+    bindImport(/\(0,([A-Za-z_$][\w$]*)\.Y\$\)\(/, {
+      Y$: () => ({ service_tier: {}, model: "fixture" }),
+    }, "service tier model config import");
+    bindImport(/return ([A-Za-z_$][\w$]*)\.v\.error/, {
+      v: { error() {} },
+    }, "service tier logger import");
+  }
   const namespace = id => new Proxy({}, {
     get(_target, name) {
       if (name === "then") return undefined;
@@ -511,14 +622,22 @@ async function verifyFastRequest(target) {
   const context = vm.createContext({ [target.requireName]: root, [target.exportsName]: {} });
   vm.runInContext(target.source, context);
   vm.runInContext(`globalThis.request=(${exported.value})`, context);
-  const store = { query: { setData() {} }, get: () => ({ type: "fromConfig" }) };
+  const writes = [];
+  const store = { query: { setData: (...args) => writes.push(args) }, get: () => ({ type: "fromConfig" }) };
   for (const method of ["apikey", "chatgpt", "personalAccessToken", "amazonBedrock", "copilot"]) {
-    authMethod = method; requirements = 0;
+    authMethod = method; requirements = 0; writes.length = 0;
     const value = await context.request(store, "local", "model", undefined);
     const expected = method === "apikey" ? { fast: true, ultrafast: true }
       : method === "copilot" ? null : { fast: false, ultrafast: false };
     assert.deepEqual(JSON.parse(JSON.stringify(value)), expected, method);
     assert.equal(requirements, ["chatgpt", "personalAccessToken", "amazonBedrock"].includes(method) ? 1 : 0);
+    if (cachesRequirements) {
+      assert.equal(writes.length, requirements, method);
+      if (requirements) {
+        assert.equal(writes[0][0], "requirements");
+        assert.deepEqual(JSON.parse(JSON.stringify(writes[0][1])), { authMethod: method, hostId: "local" });
+      }
+    }
   }
   return true;
 }

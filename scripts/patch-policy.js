@@ -19,6 +19,7 @@ const PATCH_POLICY = [
   { script: "patch-realtime-voice-auth.js", feature: "API-key 实时语音" },
   { script: "patch-codex-home-env.js", feature: "用户配置目录传递" },
   { script: "patch-windows-portable-runtime.js", feature: "Windows 便携运行时" },
+  { script: "patch-local-app-server-handshake.js", feature: "Windows 本机共享 App Server 握手" },
   { script: "patch-test-isolation.js", feature: "Windows 验收数据隔离" },
   { script: "patch-rebuild-settings.js", feature: "独立文件持久化外观偏好" },
   { script: "patch-provider-quota.js", feature: "真实 Provider 额度发送门槛" },

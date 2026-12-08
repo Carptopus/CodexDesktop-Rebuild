@@ -517,14 +517,14 @@ async function syncWin(destDir, info) {
     throw new Error(`Windows: resources dir not found${alt ? `, app.asar at ${alt}` : ""}`);
   }
 
-  assembleOutput(resourcesDir, destDir, "Windows");
+  assembleOutput(resourcesDir, destDir, "Windows", { splitWebview: true });
   if (info.sha256) writeJson(path.join(extractDir, "verified-windows-source.json"), info);
   return info;
 }
 
 // ─── Assemble output ────────────────────────────────────────────
 
-function assembleOutput(resourcesDir, destDir, label) {
+function assembleOutput(resourcesDir, destDir, label, { splitWebview = false } = {}) {
   const asarPath = path.join(resourcesDir, "app.asar");
   if (!fs.existsSync(asarPath)) throw new Error(`${label}: app.asar not found`);
 
@@ -535,6 +535,7 @@ function assembleOutput(resourcesDir, destDir, label) {
   const asarDest = path.join(destDir, "_asar");
   console.log("   [asar extract] -> _asar/");
   extractAsarForPatching(asarPath, asarDest);
+  if (splitWebview) extractWindowsWebview(resourcesDir, asarDest);
 
   // 2. Copy app.asar.unpacked/ as-is (native modules)
   const unpackedSrc = path.join(resourcesDir, "app.asar.unpacked");
@@ -557,6 +558,22 @@ function assembleOutput(resourcesDir, destDir, label) {
 
   const total = countFiles(destDir);
   console.log(`   [ok] ${total} files total`);
+}
+
+function extractWindowsWebview(resourcesDir, asarDest) {
+  const archive = path.join(resourcesDir, "webview.asar");
+  if (!fs.existsSync(archive)) return;
+  const { header } = require("@electron/asar").getRawHeader(archive);
+  const webview = header.files.webview?.files;
+  if (!webview?.["index.html"] || !webview.assets?.files || Object.keys(header.files).length !== 1) {
+    throw new Error(`未知 Windows webview.asar 布局：${archive}`);
+  }
+  // Windows 运行时优先从独立归档加载页面。补丁仍使用统一的 _asar/webview 目录。
+  if (fs.existsSync(path.join(asarDest, "webview"))) {
+    throw new Error("Windows 主归档与独立归档同时包含 webview，无法确定补丁归属");
+  }
+  console.log("   [asar extract] webview.asar -> _asar/webview/");
+  extractAsarForPatching(archive, asarDest);
 }
 
 function findResourcesDir(extractDir) {

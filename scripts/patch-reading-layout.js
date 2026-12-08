@@ -36,6 +36,10 @@ function patchDialogs(source) {
     }
     const edits = branches.map(branch => {
       const size = literal(branch.test.left), classes = literal(branch.consequent);
+      if (size === "editor" && /^editor-[\w-]+$/.test(classes)) {
+        // 原生 CSS Module 同时设置宽高，扩宽时保留它的高度和 Electron 限制。
+        return { start: branch.consequent.start, end: branch.consequent.end, text: JSON.stringify(`${classes} codex-rebuild-dialog-editor`) };
+      }
       if (!/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/.test(classes)) throw new Error(`对话框 ${size} 宽度结构未知`);
       const replaced = classes.replace(/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/, " codex-rebuild-dialog-" + size).trim();
       return { start: branch.consequent.start, end: branch.consequent.end, text: JSON.stringify(replaced) };
@@ -118,23 +122,22 @@ function patchSettings(source) {
   if (cardCallee?.type !== "MemberExpression" || cardCallee.object?.type !== "Identifier") throw new Error("原生主题设置 JSX 结构未知");
   const cardJsx = cardCallee.object.name;
   const fonts = ast.body.filter(node => node.type === "FunctionDeclaration" && source.slice(node.start, node.end).includes("settings.appearance.uiFontSize.description"));
-  if (fonts.length !== 1) throw new Error("原生设置行结构未知");
+  if (fonts.length > 1) throw new Error("原生设置行结构未知");
+  const rowContext = fonts[0] ?? variantFunctions[0];
+  const entryName = fonts.length ? "uiFontSize" : "contrast";
   const rows = [];
-  walk(fonts[0], node => {
+  walk(rowContext, node => {
     if (node.type !== "CallExpression" || node.arguments[1]?.type !== "ObjectExpression") return;
-    const names = node.arguments[1].properties.map(prop => key(prop.key));
-    if (names.length !== 3 || new Set(names).size !== 3
-      || !["entry", "description", "control"].every(name => names.includes(name))) return;
-    const properties = Object.fromEntries(node.arguments[1].properties.map(prop => [key(prop.key), prop]));
-    if (properties.entry.value?.type === "MemberExpression"
-      && key(properties.entry.value.property) === "uiFontSize") rows.push(node);
+    const properties = Object.fromEntries(node.arguments[1].properties.map(prop => [key(prop.key), prop.value]));
+    if (properties.entry?.type === "MemberExpression" && key(properties.entry.property) === entryName
+      && properties.control && (fonts.length ? properties.description : literal(properties.size) === "compact")) rows.push(node);
   });
   const rowCall = unique(rows, "原生外观设置行");
   const row = source.slice(rowCall.arguments[0].start, rowCall.arguments[0].end);
   // 从原生设置组件的 formatMessage 接收者，反向识别 useIntl 调用。
   const fontDeclarations = [];
-  walk(fonts[0], node => { if (node.type === "VariableDeclarator") fontDeclarations.push(node); });
-  walk(fonts[0], node => {
+  walk(rowContext, node => { if (node.type === "VariableDeclarator") fontDeclarations.push(node); });
+  walk(rowContext, node => {
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && key(node.callee.property) === "formatMessage") {
       const declaration = fontDeclarations.find(item => item.id.name === node.callee.object.name && item.init?.type === "CallExpression" && ["Identifier", "SequenceExpression"].includes(item.init.callee.type));
       if (declaration) intlCalls.push(source.slice(declaration.init.callee.start, declaration.init.callee.end));
@@ -143,9 +146,11 @@ function patchSettings(source) {
   if (!intlCalls.length || new Set(intlCalls).size !== 1) throw new Error("原生设置语言上下文未知");
   const at = cardCalls[0].children.end - 1;
   const placement = `,${PLACEMENT_MARKER}${appearanceProps.section}===\`visual\`&&(!${appearanceProps.showVariantTitle}||${appearanceProps.variant}===\`dark\`)&&(0,${cardJsx}.jsx)(${MARKER},{})`;
+  // 新版设置行从 entry.title 取标题，仍可使用原生行渲染本地提供的标题和控件。
+  const rowAdapter = fonts.length ? "" : `\nfunction __CodexRebuildReadingRow({label,...props}){return (0,${cardJsx}.jsx)(${row},{...props,entry:{title:{localizedText:label}},anchored:false});}`;
   const result = `import {renderReadingWidth as __renderCodexReadingWidth} from "./${MODULE}";\n`
     + source.slice(0, at) + placement + source.slice(at)
-    + `\nfunction ${MARKER}(){return __renderCodexReadingWidth(${states[0]},${jsx},${row},(${intlCalls[0]})());}\n`;
+    + rowAdapter + `\nfunction ${MARKER}(){return __renderCodexReadingWidth(${states[0]},${jsx},${fonts.length ? row : "__CodexRebuildReadingRow"},(${intlCalls[0]})());}\n`;
   parse(result, { ecmaVersion: "latest", sourceType: "module" });
   return result;
 }

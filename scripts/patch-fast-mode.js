@@ -11,7 +11,8 @@ const fs = require("fs");
 const path = require("path");
 const { parse } = require("acorn");
 const { relPath, SRC_DIR } = require("./patch-util");
-const { isRspackFrontend, findFrontendModules, replaceFrontendModule } = require("./rspack-util");
+const { isRspackFrontend, findFrontendModules, moduleImports, moduleExports,
+  replaceFrontendModule } = require("./rspack-util");
 
 const PLATFORMS = ["mac-arm64", "mac-x64", "win"];
 const SETTINGS_AUTH_MARKER = "/* CodexRebuildServiceTierApiKeyAuth */";
@@ -281,6 +282,33 @@ function patchRspackSource(source, role) {
   return { status: "patched", source: next };
 }
 
+function rspackRequestTargets(directory, consumers) {
+  const hasInlineAuth = consumers.map(({ source }) => {
+    const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+    return source.includes(REQUEST_ACCESS_MARKER) || nodes(ast, node => node.type === "IfStatement" &&
+      returnsNull(node.consequent) && exactAuthPair(node.test, source, "&&", "!==") != null).length > 0;
+  });
+  if (hasInlineAuth.every(Boolean)) return consumers;
+  if (hasInlineAuth.some(Boolean)) throw new Error("service tier request 模块副本的认证路径不一致");
+
+  // 新版将认证和 requirements 查询移到单独导出的 helper。沿请求模块的真实依赖定位。
+  const dependencies = consumers.map((consumer) => {
+    const matches = moduleImports(consumer).filter(({ local }) =>
+      consumer.source.includes(`await (0,${local}.q)(`) || consumer.source.includes(`await(0,${local}.q)(`));
+    if (matches.length !== 1) throw new Error("service tier request 权限 helper 导入不唯一");
+    return matches[0].id;
+  });
+  if (new Set(dependencies).size !== 1) throw new Error("service tier request 权限 helper 副本不一致");
+  const helpers = findFrontendModules(directory, { all: ["query.setData", "personalAccessToken", "amazonBedrock"] })
+    .filter((helper) => helper.id === dependencies[0]);
+  if (helpers.length !== consumers.length || helpers.some((helper) => {
+    const access = moduleExports(helper).find(item => item.exported === "q");
+    return !consumers.some(consumer => consumer.file === helper.file) || !access?.value.includes("query.setData") ||
+      !["chatgpt", "personalAccessToken", "amazonBedrock"].every(method => access.value.includes(method));
+  })) throw new Error("service tier request 权限 helper 结构异常");
+  return helpers;
+}
+
 function patchRspack(directory, check) {
   const plans = [];
   for (const [role, all] of [["settings", ["serviceTierAccess", "authMethod", "isPending"]],
@@ -293,7 +321,8 @@ function patchRspack(directory, check) {
     } });
     // Rspack 会在多个异步 chunk 中携带同一模块，各副本分别按结构验证。
     if (!targets.length || new Set(targets.map(target => target.id)).size !== 1) throw new Error(`service tier ${role} 模块不唯一`);
-    for (const target of targets) plans.push({ target, result: patchRspackSource(target.source, role) });
+    const implementations = role === "request" ? rspackRequestTargets(directory, targets) : targets;
+    for (const target of implementations) plans.push({ target, result: patchRspackSource(target.source, role) });
   }
   for (const { target, result } of plans) if (!check && result.status === "patched") {
     fs.writeFileSync(target.file, replaceFrontendModule(target, result.source), "utf8");

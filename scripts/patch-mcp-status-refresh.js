@@ -318,12 +318,158 @@ function verifyRspackInventory(source, owner, inventory, globalReady) {
   }
 }
 
+function rspackOwner(ast, branch) {
+  const owners = nodes(ast, node => node.type === "FunctionDeclaration" &&
+    node.start < branch.start && node.end > branch.end);
+  if (owners.length !== 1) {
+    throw new Error(`Rspack MCP 通知处理函数数量异常（${owners.length}）`);
+  }
+  return owners[0];
+}
+
+function rspackBinding(owner, name) {
+  const matches = nodes(owner.body, node => node.type === "VariableDeclarator" &&
+    node.id?.type === "Identifier" && node.id.name === name, { ownScope: true });
+  if (matches.length !== 1) {
+    throw new Error(`Rspack MCP 通知绑定缺失或不唯一：${name}（${matches.length}）`);
+  }
+  return matches[0];
+}
+
+function patchRspackThreePartSource(source, ast, branch, sequence) {
+  const [hook, ready, scoped] = sequence.expressions;
+  if (ready.type !== "ConditionalExpression" || scoped.type !== "ConditionalExpression") {
+    throw new Error("Rspack MCP 三段通知条件结构异常");
+  }
+  const text = node => source.slice(node.start, node.end);
+  const readyText = text(ready.test);
+  const notification = readyText.match(/([A-Za-z_$][\w$]*)\.params\.status/)?.[1];
+  if (!notification || !readyText.includes("params.threadId") || !readyText.includes("ready")) {
+    throw new Error("Rspack MCP thread ready 条件结构异常");
+  }
+
+  const scheduled = ready.consequent?.type === "SequenceExpression"
+    ? ready.consequent.expressions[1] : null;
+  const timerGuard = scheduled?.type === "LogicalExpression" && scheduled.operator === "&&"
+    ? scheduled.left : null;
+  const assignment = scheduled?.right;
+  const timeout = assignment?.right;
+  const callback = timeout?.arguments?.[0];
+  if (!timerGuard || assignment?.type !== "AssignmentExpression" ||
+      assignment.left?.type !== "Identifier" || timeout?.type !== "CallExpression" ||
+      timeout.callee?.type !== "Identifier" || timeout.callee.name !== "setTimeout" ||
+      staticValue(timeout.arguments[1]) !== 0 ||
+      callback?.type !== "ArrowFunctionExpression" || callback.body?.type !== "BlockStatement") {
+    throw new Error("Rspack MCP 三段刷新计时器结构异常");
+  }
+
+  const callbackWork = callback.body.body.at(-1)?.type === "ExpressionStatement"
+    ? callback.body.body.at(-1).expression : null;
+  if (callbackWork?.type !== "SequenceExpression" || callbackWork.expressions.length !== 2) {
+    throw new Error("Rspack MCP 三段刷新回调结构异常");
+  }
+  const guarded = callbackWork.expressions[1];
+  if (guarded?.type !== "LogicalExpression" || guarded.operator !== "&&" ||
+      guarded.left?.type !== "CallExpression" || guarded.left.callee?.type !== "Identifier" ||
+      guarded.right?.type !== "SequenceExpression" || guarded.right.expressions.length !== 2) {
+    throw new Error("Rspack MCP 三段刷新守卫结构异常");
+  }
+  const inventoryCall = guarded.right.expressions[0];
+  const mentionCall = guarded.right.expressions[1];
+  if (inventoryCall?.type !== "CallExpression" || inventoryCall.callee?.type !== "Identifier" ||
+      inventoryCall.arguments.length !== 0 || mentionCall?.type !== "CallExpression" ||
+      mentionCall.callee?.type !== "Identifier" || mentionCall.arguments.length !== 1 ||
+      !text(mentionCall.arguments[0]).includes("mention-discovery")) {
+    throw new Error("Rspack MCP 三段轻量刷新调用结构异常");
+  }
+
+  const mentionKey = mentionCall.arguments[0];
+  if (mentionKey?.type !== "ArrayExpression" || mentionKey.elements.length !== 3 ||
+      mentionKey.elements[0]?.type !== "SpreadElement" ||
+      mentionKey.elements[1]?.type !== "Identifier") {
+    throw new Error("Rspack MCP 三段轻量 query key 结构异常");
+  }
+  const base = text(mentionKey.elements[0].argument);
+  const host = text(mentionKey.elements[1]);
+  const refreshName = mentionCall.callee.name;
+  const scopedText = text(scoped.test);
+
+  const globalReady = ready.alternate;
+  if (globalReady?.type !== "LogicalExpression" || globalReady.operator !== "&&" ||
+      globalReady.right?.type !== "CallExpression" || globalReady.right.callee?.type !== "Identifier") {
+    throw new Error("Rspack MCP global ready inventory 结构异常");
+  }
+  const globalReadyTest = text(globalReady.left);
+  const globalInventoryCall = text(globalReady.right);
+  const directInventoryName = globalReady.right.callee.name;
+
+  const accumulation = ready.consequent.expressions[0];
+  if (accumulation?.type !== "AssignmentExpression" || accumulation.operator !== "=" ||
+      accumulation.left?.type !== "Identifier" ||
+      accumulation.right?.type !== "LogicalExpression" || accumulation.right.operator !== "||" ||
+      accumulation.right.left?.type !== "Identifier" ||
+      accumulation.right.left.name !== accumulation.left.name) {
+    throw new Error("Rspack MCP inventory 累积结构异常");
+  }
+  const inventoryState = accumulation.left.name;
+
+  const clientReferences = nodes(scoped.alternate, node => node.type === "MemberExpression" &&
+    propertyName(node) === "queryClient")
+    .map(node => text(node));
+  const queryClient = [...new Set(clientReferences)].find(value => /^\w+\.queryClient$/.test(value));
+  if (!queryClient) throw new Error("Rspack MCP 三段 queryClient 结构异常");
+
+  const owner = rspackOwner(ast, branch);
+  const stateBinding = rspackBinding(owner, inventoryState);
+  const activeBinding = rspackBinding(owner, guarded.left.callee.name);
+  const refreshBinding = rspackBinding(owner, refreshName);
+  const deferredInventoryBinding = rspackBinding(owner, inventoryCall.callee.name);
+  const directInventoryBinding = rspackBinding(owner, directInventoryName);
+  const activeText = source.slice(activeBinding.init.start, activeBinding.init.end);
+  const refreshText = source.slice(refreshBinding.init.start, refreshBinding.init.end);
+  const deferredText = source.slice(deferredInventoryBinding.init.start,
+    deferredInventoryBinding.init.end);
+  const directText = source.slice(directInventoryBinding.init.start, directInventoryBinding.init.end);
+  const failedHelpers = [
+    source.slice(stateBinding.init.start, stateBinding.init.end) === "!1" ? null : "inventory state",
+    activeText.includes("()=>") ? null : "active guard",
+    refreshText.includes(queryClient) && refreshText.includes("queryKey") &&
+      refreshText.includes("cancelRefetch:")
+      ? null : "query refresh",
+    deferredText.includes("=>") && deferredText.includes(inventoryState) &&
+      deferredText.includes(`${directInventoryName}(`) ? null : "deferred inventory",
+    ["installed-inventory", "installed"].every(term => directText.includes(term))
+      ? null : "direct inventory",
+  ].filter(Boolean);
+  if (failedHelpers.length) {
+    throw new Error(`Rspack MCP 三段辅助函数结构异常：${failedHelpers.join("、")}`);
+  }
+  if (source.includes("__codexMcpThreadReadyPending")) {
+    throw new Error("Rspack MCP thread-ready pending binding 已存在但缺少补丁标记");
+  }
+
+  const timer = assignment.left.name;
+  const toolsKey = `[...${base},${host},\`toolsAndAuthOnly\`]`;
+  const toolsCall = `${refreshName}(${toolsKey})`;
+  const fullStale = `${queryClient}.invalidateQueries({queryKey:[...${base},${host}],predicate:({queryKey:e})=>e.length===${base}.length+2&&e[${base}.length+1]===\`full\`,refetchType:\`none\`})${MARKER}`;
+  const schedule = `(${readyText}||${scopedText})&&(${readyText}&&(${text(accumulation)},__codexMcpThreadReadyPending=!0),${timer}??=setTimeout(()=>{${timer}=void 0;let __codexReady=__codexMcpThreadReadyPending;__codexMcpThreadReadyPending=!1;${text(guarded.left)}&&(${toolsCall},__codexReady&&${text(inventoryCall)},${text(mentionCall)},${fullStale})},${REFRESH_DELAY_MS}))`;
+  const globalInventoryTest = `null==${notification}.params.threadId&&${globalReadyTest}`;
+  const replacement = `${text(hook)},${schedule},${globalInventoryTest}&&${globalInventoryCall},${text(scoped.alternate)}`;
+  let next = source.slice(0, sequence.start) + replacement + source.slice(sequence.end);
+  next = next.slice(0, owner.body.start + 1) +
+    "let __codexMcpThreadReadyPending=!1;" + next.slice(owner.body.start + 1);
+  validatePatchedSource(next);
+  return { status: "patched", source: next };
+}
+
 function patchRspackSource(source) {
   if (source.includes(MARKER)) { validatePatchedSource(source); return { status: "already-patched", source }; }
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   const branch = targetCase(ast);
   const sequence = branch.consequent[0].expression;
-  if (sequence.type !== "SequenceExpression" || sequence.expressions.length !== 2) throw new Error("Rspack MCP 通知表达式漂移");
+  if (sequence.type !== "SequenceExpression") throw new Error("Rspack MCP 通知表达式漂移");
+  if (sequence.expressions.length === 3) return patchRspackThreePartSource(source, ast, branch, sequence);
+  if (sequence.expressions.length !== 2) throw new Error("Rspack MCP 通知表达式漂移");
   const [ready, scoped] = sequence.expressions;
   const text = node => source.slice(node.start, node.end);
   const notification = text(ready.test).match(/([\w$]+)\.params\.status/)?.[1];

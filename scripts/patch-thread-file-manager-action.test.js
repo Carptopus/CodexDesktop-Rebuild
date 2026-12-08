@@ -16,10 +16,12 @@ const {
   SIDEBAR_MARKER,
   hasSidebarMenuSignatures,
   hasNativeDirectAction,
+  inspectRspackOpenWorkspaceShape,
   patchRspackMenuAggregatorSource,
   patchRspackModuleSource,
   patchSidebarSource,
   patchSource,
+  selectRspackMenuAggregatorTargets,
   selectTargets,
 } = require("./patch-thread-file-manager-action");
 
@@ -802,6 +804,50 @@ test("Rspack 菜单聚合结构漂移时 fail-closed", () => {
     "return{id:\"window\",items:[...eq,eZ]}}",
   );
   assert.equal(changed.status, "unexpected-menu-aggregator-spread-count");
+});
+
+test("26.1201 两份共享菜单实现逐份修补对应聚合器", () => {
+  const workspaceSources = [
+    createRspackSingleWorkspaceMenuBundle(),
+    createRspackSingleWorkspaceMenuBundle() + "/* shared frontend copy b */",
+  ];
+  const aggregatorSources = [
+    createRspackMenuAggregatorBundle(),
+    createRspackMenuAggregatorBundle() + "/* shared frontend copy b */",
+  ];
+  const targets = selectRspackMenuAggregatorTargets(
+    "win",
+    workspaceSources,
+    aggregatorSources,
+  );
+  assert.deepEqual(targets.map(({ patchKind }) => patchKind),
+    ["menu-aggregator", "menu-aggregator"]);
+  for (const source of workspaceSources) {
+    const result = patchRspackModuleSource({ source, requireName: "n" });
+    assert.equal(result.status, "patched", result.error?.message);
+    assert.ok(result.source.includes("__codexFileManagerAction:"));
+    assert.equal(inspectRspackOpenWorkspaceShape(result.source)?.shape, "object");
+  }
+  for (const source of aggregatorSources) {
+    const result = patchRspackMenuAggregatorSource(source);
+    assert.equal(result.status, "patched", result.error?.message);
+    assert.ok(result.source.includes(AGGREGATOR_MARKER));
+  }
+});
+
+test("Rspack 聚合器副本数量或身份与共享菜单实现不一致时 fail-closed", () => {
+  const workspaceCopies = [{ id: "D" }, { id: "D" }];
+  assert.throws(
+    () => selectRspackMenuAggregatorTargets("win", workspaceCopies, [{ id: "A" }]),
+    /matching 2 workspace implementation\(s\), found 1 module\(s\), 1 id\(s\)/,
+  );
+  assert.throws(
+    () => selectRspackMenuAggregatorTargets("win", workspaceCopies, [
+      { id: "A" },
+      { id: "B" },
+    ]),
+    /found 2 module\(s\), 2 id\(s\)/,
+  );
 });
 
 test("CLI 在实际资源目录执行 check → apply → check，重复目标在写入前被拒绝", t => {

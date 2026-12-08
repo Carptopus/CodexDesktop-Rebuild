@@ -7,6 +7,8 @@ const path = require("node:path");
 const {
   assertWindowsPortableRuntime,
   createDmg,
+  computeAsarHeaderHash,
+  repackWindowsAsars,
   ensureWindowsPortableLauncher,
   isRetryableHdiutilError,
   keepUpstreamCodex,
@@ -294,4 +296,84 @@ test("外置插件覆盖可替换上游只读配置并保留文件权限", (t) =
   assert.equal(fs.statSync(destination).mode & 0o777, originalMode);
   assert.equal(fs.readFileSync(source, "utf8"), patched);
   assert.equal(fs.statSync(source).mode & 0o200, 0);
+});
+
+
+for (const split of [false, true]) {
+  test(`Windows 真实 ASAR 重打包保留${split ? "双归档" : "单归档"}边界与补丁`, async (t) => {
+    const { createPackageWithOptions, listPackage, extractFile, uncacheAll } = require("@electron/asar");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-windows-repack-test-"));
+    t.after(() => { uncacheAll(); fs.rmSync(directory, { recursive: true, force: true }); });
+    const source = path.join(directory, "source");
+    const resources = path.join(directory, "resources");
+    fs.mkdirSync(path.join(source, "webview", "assets"), { recursive: true });
+    fs.mkdirSync(resources);
+    fs.mkdirSync(path.join(source, "node_modules", "node-pty"), { recursive: true });
+    fs.writeFileSync(path.join(source, "node_modules", "node-pty", "pty.node"), "native module");
+    fs.writeFileSync(path.join(source, "package.json"), '{"main":"main.js"}');
+    fs.writeFileSync(path.join(source, "main.js"), "original main");
+    fs.writeFileSync(path.join(source, "webview", "index.html"), "original page");
+    fs.writeFileSync(path.join(source, "webview", "assets", "patched.js"), "original asset");
+    await createPackageWithOptions(source, path.join(resources, "app.asar"), split
+      ? { globOptions: { ignore: [path.join(source, "webview").split(path.sep).join("/") + "{,/**}"] } } : {});
+    if (split) await createPackageWithOptions(source, path.join(resources, "webview.asar"), { pattern: "/webview{,/**/*}" });
+    fs.writeFileSync(path.join(source, "main.js"), "patched main");
+    fs.writeFileSync(path.join(source, "webview", "index.html"), "patched page");
+    fs.writeFileSync(path.join(source, "webview", "assets", "patched.js"), "patched asset");
+    for (const name of split ? ["app.asar", "webview.asar"] : ["app.asar"]) {
+      fs.mkdirSync(path.join(resources, `${name}.unpacked`), { recursive: true });
+      fs.writeFileSync(path.join(resources, `${name}.unpacked`, "stale.txt"), "stale");
+    }
+    const archives = await repackWindowsAsars(source, resources);
+    uncacheAll();
+    assert.deepEqual(archives.map((entry) => entry.name), split ? ["app.asar", "webview.asar"] : ["app.asar"]);
+    const app = path.join(resources, "app.asar");
+    const webview = path.join(resources, split ? "webview.asar" : "app.asar");
+    assert.equal(extractFile(app, "main.js").toString(), "patched main");
+    assert.equal(fs.readFileSync(path.join(resources, "app.asar.unpacked", "node_modules", "node-pty", "pty.node"), "utf8"), "native module");
+    assert.equal(fs.existsSync(path.join(resources, "app.asar.unpacked", "stale.txt")), false);
+    if (split) assert.equal(fs.existsSync(path.join(resources, "webview.asar.unpacked")), false);
+    assert.equal(extractFile(webview, path.join("webview", "index.html")).toString(), "patched page");
+    assert.equal(extractFile(webview, path.join("webview", "assets", "patched.js")).toString(), "patched asset");
+    assert.equal(listPackage(app).some((name) => name.replaceAll("\\", "/").startsWith("/webview")), !split);
+    if (split) assert.ok(listPackage(webview).every((name) => name.replaceAll("\\", "/").startsWith("/webview")));
+    for (const entry of archives) {
+      assert.notEqual(entry.oldHash, entry.newHash);
+      assert.equal(entry.newHash, computeAsarHeaderHash(path.join(resources, entry.name)));
+    }
+  });
+}
+
+test("独立 webview 源码缺失时在修改归档前失败", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-missing-webview-test-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, "app.asar"), "unchanged app");
+  fs.writeFileSync(path.join(directory, "webview.asar"), "unchanged webview");
+  await assert.rejects(repackWindowsAsars(path.join(directory, "source"), directory), /webview\/index.html/);
+  assert.equal(fs.readFileSync(path.join(directory, "app.asar"), "utf8"), "unchanged app");
+});
+
+
+test("Windows 双归档完整性逐份替换且保留其它可执行文件字节", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-split-integrity-test-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const appOld = "a".repeat(64), appNew = "b".repeat(64);
+  const webOld = "c".repeat(64), webNew = "d".repeat(64);
+  const exe = path.join(directory, "ChatGPT.exe");
+  const metadata = (app, web) => JSON.stringify([
+    { file: "resources\\app.asar", alg: "SHA256", value: app },
+    { file: "resources\\webview.asar", alg: "SHA256", value: web },
+  ]);
+  fs.writeFileSync(exe, "prefix" + metadata(appOld, webOld) + "suffix");
+  const stub = path.join(directory, "Codex.exe");
+  fs.writeFileSync(stub, "msix-stub");
+  for (const [name, oldHash, newHash] of [["app.asar", appOld, appNew], ["webview.asar", webOld, webNew]]) {
+    assert.equal(patchWindowsAsarIntegrity(directory, oldHash, newHash, { required: true, name }), exe);
+  }
+  assert.equal(fs.readFileSync(exe, "utf8"), "prefix" + metadata(appNew, webNew) + "suffix");
+  assert.equal(fs.readFileSync(stub, "utf8"), "msix-stub");
+  assert.throws(() => patchWindowsAsarIntegrity(directory, webOld, webNew, { required: true, name: "webview.asar" }), /webview.asar.*not found/);
+  fs.writeFileSync(exe, webOld + webOld);
+  assert.throws(() => patchWindowsAsarIntegrity(directory, webOld, webNew, { required: true }), /Ambiguous/);
+  assert.equal(fs.readFileSync(exe, "utf8"), webOld + webOld);
 });
