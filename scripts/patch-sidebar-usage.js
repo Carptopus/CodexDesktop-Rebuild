@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** 复用官方额度查询，用剩余额度圆环替换侧栏头像。 */
+/** 复用官方额度查询，在侧栏展示剩余额度圆环。 */
 const fs = require("node:fs");
 const path = require("node:path");
 const { parse } = require("acorn");
@@ -10,6 +10,7 @@ const { isRspackFrontend, findFrontendModules, replaceFrontendModule, moduleImpo
 const MODULE = "codex-rebuild-sidebar-usage.js";
 const MARKER = "/* CodexRebuildSidebarUsage */";
 const RAIL_MARKER = "/* CodexRebuildSidebarUsageRail */";
+const MENU_MARKER = "/* CodexRebuildSidebarUsageMenu */";
 const COMPONENT = "__CodexSidebarUsage";
 const ACCOUNT_COMPONENT = "__CodexAccountSidebarUsage";
 const RENDER = "__codexRenderSidebarUsage";
@@ -91,7 +92,113 @@ function findRspackSidebarTarget(directory) {
       !nodes(factory, node => node.type === "CallExpression" && node.callee.name === fetch.id.name).length) {
     throw new Error("原生自动查询与官方额度请求关系未知");
   }
-  return { ...target, usageAtomExpression: `${target.requireName}(${JSON.stringify(queryImport.id)})[${JSON.stringify(queryExport.exported)}]` };
+  return { ...target, usageAtomModule: queryImport.id, usageAtomExport: queryExport.exported,
+    usageAtomExpression: `${target.requireName}(${JSON.stringify(queryImport.id)})[${JSON.stringify(queryExport.exported)}]` };
+}
+
+function findRspackUsageTarget(directory) {
+  return unique(findFrontendModules(directory, {
+    all: ["AmbientUsageRailMenu", "codex.ambientUsage.railMenu.usage", "triggerButton"],
+    test: (source, module) => moduleExports(module).some(item => item.exported === "AmbientUsageRailMenu"),
+  }), "侧栏独立额度菜单模块");
+}
+
+function usageMenuShape(source) {
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  const exported = unique(nodes(ast, node => node.type === "Property" &&
+    key(node.key) === "AmbientUsageRailMenu" && node.value.type === "ArrowFunctionExpression" &&
+    node.value.body.type === "Identifier"), "原生额度菜单导出");
+  const menu = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
+    node.id.name === exported.value.body.name), "原生额度菜单组件");
+  const custom = nodes(menu, node => node.type === "CallExpression" && node.arguments[0]?.name === COMPONENT);
+  const indicators = nodes(menu, node => node.type === "CallExpression" &&
+    ["source", "remaining", "reserveRemaining", "creditBalance", "interactive"]
+      .every(name => props(node.arguments[1])[name]));
+  const indicator = unique(indicators, "原生额度图形");
+  const mount = custom.length ? unique(custom, "独立额度圆环挂载") : indicator;
+  if (custom.length && props(mount.arguments[1]).fallback !== indicator) throw new Error("原生额度图形回退关系未知");
+  const assignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
+    node.left.type === "Identifier" && node.right === mount), "额度图形赋值");
+  const button = unique(nodes(menu, node => node.type === "CallExpression" &&
+    ["aria-label", "aria-description", "pill", "children"].every(name => props(node.arguments[1])[name]) &&
+    props(node.arguments[1]).children.name === assignment.left.name), "原生额度菜单按钮");
+  const buttonAssignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
+    node.left.type === "Identifier" && node.right === button), "额度菜单按钮赋值");
+  const dropdown = unique(nodes(menu, node => node.type === "CallExpression" &&
+    ["open", "onOpenChange", "triggerButton", "children"].every(name => props(node.arguments[1])[name])),
+  "原生额度下拉菜单");
+  const trigger = props(dropdown.arguments[1]).triggerButton;
+  if (trigger.type !== "Identifier") throw new Error("额度菜单触发器结构未知");
+  const tooltip = nodes(menu, node => node.type === "CallExpression" &&
+    ["content", "disabled", "requiresFocus", "side", "children"].every(name => props(node.arguments[1])[name]) &&
+    props(node.arguments[1]).children.name === buttonAssignment.left.name);
+  const triggerAssignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
+    node.left.name === trigger.name && (custom.length
+      ? node.right.type === "Identifier" && node.right.name === buttonAssignment.left.name
+      : node.right === tooltip[0])), "额度菜单触发器赋值");
+  if (tooltip.length !== (custom.length ? 0 : 1)) throw new Error("额度悬停提示替换结构未知");
+  const jsx = indicator.callee.type === "SequenceExpression" ? indicator.callee.expressions.at(-1) : indicator.callee;
+  if (jsx.type !== "MemberExpression" || key(jsx.property) !== "jsx" || jsx.object.type !== "Identifier") {
+    throw new Error("独立额度 JSX 结构未知");
+  }
+  return { ast, menu, indicator, mount, button, dropdown, tooltip: tooltip[0],
+    triggerAssignment, buttonName: buttonAssignment.left.name, jsx: jsx.object.name };
+}
+
+function rspackUsageContext(sidebar, target) {
+  if (sidebar.source.includes(MARKER) || sidebar.source.includes(RAIL_MARKER)) {
+    throw new Error("检测到旧头像替换补丁，请使用本版官方原始资源重新应用");
+  }
+  const shape = analyze(sidebar.source, parse(sidebar.source, { ecmaVersion: "latest" }), [], sidebar);
+  const imports = moduleImports(sidebar);
+  const hook = expression => {
+    const parsed = parse(`(${expression})`, { ecmaVersion: "latest" }).body[0].expression;
+    const reference = parsed.type === "SequenceExpression" ? parsed.expressions.at(-1) : parsed;
+    if (reference.type !== "MemberExpression" || reference.object.type !== "Identifier") throw new Error("共享账户 Hook 引用未知");
+    const imported = unique(imports.filter(item => item.local === reference.object.name), "共享账户 Hook 依赖");
+    return `(0,${target.requireName}(${JSON.stringify(imported.id)})[${JSON.stringify(key(reference.property))}])`;
+  };
+  return { authHook: hook(shape.authHook), readHook: hook(shape.readHook), intlHook: hook(shape.intlHook),
+    usageAtom: `${target.requireName}(${JSON.stringify(sidebar.usageAtomModule)})[${JSON.stringify(sidebar.usageAtomExport)}]`,
+    jsx: usageMenuShape(target.source).jsx };
+}
+
+function componentBridges(shape) {
+  return `\n${MARKER}\nfunction ${COMPONENT}(props){const auth=${shape.authHook}();return props.hidden||auth.authMethod!==\`chatgpt\`?props.fallback:(0,${shape.jsx}.jsx)(${ACCOUNT_COMPONENT},props);}\n`
+    + `function ${ACCOUNT_COMPONENT}(props){${shape.initialize ? `${shape.initialize}();` : ""}const auth=${shape.authHook}(),usage=${shape.readHook}(${shape.usageAtom}),intl=${shape.intlHook}();return ${RENDER}({...props,auth,usage:usage.data,intl,jsx:${shape.jsx}});}\n`;
+}
+
+function patchUsageMenuSource(source, context) {
+  try {
+    const shape = usageMenuShape(source);
+    if (source.includes(MENU_MARKER)) {
+      if (source.split(MENU_MARKER).length !== 2 || source.split(MARKER).length !== 2 ||
+          !source.includes(MODULE) || shape.mount === shape.indicator ||
+          literal(props(shape.mount.arguments[1]).compact) !== true ||
+          literal(props(shape.mount.arguments[1]).hidden) !== false ||
+          !shape.ast.body.some(node => node.id?.name === ACCOUNT_COMPONENT)) {
+        throw new Error("独立额度菜单补丁标记不完整");
+      }
+      return { status: "already-patched", source };
+    }
+    if (!context || [COMPONENT, ACCOUNT_COMPONENT, RENDER, MODULE, MARKER].some(value => source.includes(value))) {
+      throw new Error("独立额度依赖缺失或注入名称已占用");
+    }
+    const original = source.slice(shape.indicator.start, shape.indicator.end);
+    const mount = `(0,${shape.jsx}.jsx)(${COMPONENT},{fallback:${original},compact:true,hidden:false})`;
+    const patched = applyEdits(source, [
+      { start: shape.menu.start, end: shape.menu.start, text: `${MENU_MARKER}\n` },
+      { start: shape.indicator.start, end: shape.indicator.end, text: mount },
+      // 原生下拉菜单仍使用原按钮；悬停提示交给我们的实时重置倒计时，避免双提示。
+      { start: shape.tooltip.start, end: shape.tooltip.end, text: shape.buttonName },
+    ]);
+    const result = `import {renderSidebarUsage as ${RENDER}} from "./${MODULE}";\n`
+      + patched + componentBridges({ ...context, jsx: shape.jsx });
+    usageMenuShape(result);
+    return { status: "patched", source: result };
+  } catch (error) {
+    return { status: "unexpected-shape", source, reason: error.message };
+  }
 }
 
 function usageAssignments(ast, fetchName) {
@@ -271,8 +378,7 @@ function patchSource(source, { relatedSources = [], rspack } = {}) {
     }
     const shape = analyze(source, ast, relatedSources, rspack);
     const call = `(0,${shape.jsx}.jsx)(${COMPONENT},{fallback:${shape.avatarSlot.init.name},compact:${shape.compact},hidden:${shape.hidden}})`;
-    const bridges = `\n${MARKER}\nfunction ${COMPONENT}(props){const auth=${shape.authHook}();return props.hidden||auth.authMethod!==\`chatgpt\`?props.fallback:(0,${shape.jsx}.jsx)(${ACCOUNT_COMPONENT},props);}\n`
-      + `function ${ACCOUNT_COMPONENT}(props){${shape.initialize ? `${shape.initialize}();` : ""}const auth=${shape.authHook}(),usage=${shape.readHook}(${shape.usageAtom}),intl=${shape.intlHook}();return ${RENDER}({...props,auth,usage:usage.data,intl,jsx:${shape.jsx}});}\n`;
+    const bridges = componentBridges(shape);
     const patched = applyEdits(source, [{ start: shape.avatarSlot.init.start, end: shape.avatarSlot.init.end, text: call }]);
     const result = patchRail(`import {renderSidebarUsage as ${RENDER}} from "./${MODULE}";\n` + patched + bridges,
       shape.footer.id.name);
@@ -291,9 +397,10 @@ function main() {
     const directory = path.join(SRC_DIR, name, "_asar", "webview", "assets");
     if (!platform && !fs.existsSync(directory)) continue;
     if (isRspackFrontend(directory)) {
-      const targetFile = findRspackSidebarTarget(directory);
+      const sidebar = findRspackSidebarTarget(directory);
+      const targetFile = findRspackUsageTarget(directory);
       // 与账户菜单订阅完全相同的自动查询 Atom，沿用原生推送、账户隔离与刷新。
-      const result = patchSource(targetFile.source, {rspack:targetFile});
+      const result = patchUsageMenuSource(targetFile.source, rspackUsageContext(sidebar, targetFile));
       if (!["patched", "already-patched"].includes(result.status)) throw new Error(result.reason ?? result.status);
       const importLine = 'import {renderSidebarUsage as '+RENDER+'} from "./'+MODULE+'";';
       const body = result.source.replace(importLine, '/* '+MODULE+' */');
@@ -302,7 +409,7 @@ function main() {
         fs.writeFileSync(targetFile.file, chunk);
         fs.copyFileSync(path.join(__dirname, "runtime", "sidebar-usage.mjs"), path.join(directory, MODULE));
       }
-      console.log(`[ok] Rspack 头像额度与共享查询${check ? "结构检查通过" : "已应用"}`);
+      console.log(`[ok] Rspack 原生头像保留、右侧独立额度与共享查询${check ? "结构检查通过" : "已应用"}`);
       count++;
       continue;
     }
@@ -325,5 +432,6 @@ function main() {
   if (!count) throw new Error("缺少侧栏额度目标资源");
 }
 if (require.main === module) main();
-module.exports = { MODULE, MARKER, RAIL_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
-  findRspackSidebarTarget, isSidebarSignature, patchRail, patchSource };
+module.exports = { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
+  findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
+  isSidebarSignature, patchRail, patchSource };

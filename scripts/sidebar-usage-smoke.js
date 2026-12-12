@@ -7,8 +7,10 @@ const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
 const { parse } = require("acorn");
 const { key, literal, nodes, unique } = require("./patch-ast-util");
-const { MODULE, MARKER, RAIL_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget, findRspackSidebarTarget, isSidebarSignature, patchSource } = require("./patch-sidebar-usage");
-const { isRspackFrontend } = require("./rspack-util");
+const { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
+  findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
+  isSidebarSignature, patchSource } = require("./patch-sidebar-usage");
+const { isRspackFrontend, moduleImports } = require("./rspack-util");
 const props = node => Object.fromEntries((node?.properties ?? [])
   .filter(property => property.type === "Property" && !property.computed)
   .map(property => [key(property.key), property.value]));
@@ -36,8 +38,9 @@ async function main() {
   let rspack;
   if (args[0] === "--assets" && args.length === 2) {
     const assets = path.resolve(args[1]);
-    const target = isRspackFrontend(assets) ? findRspackSidebarTarget(assets) : findSidebarTarget(assets);
-    if (target.usageAtomExpression) rspack = target;
+    const sidebar = isRspackFrontend(assets) ? findRspackSidebarTarget(assets) : findSidebarTarget(assets);
+    const target = sidebar.usageAtomExpression ? findRspackUsageTarget(assets) : sidebar;
+    if (sidebar.usageAtomExpression) rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
     source = target.source;
     if (!rspack && !source.includes("/wham/usage")) {
       const initial = unique(fs.readdirSync(assets).filter(name => /^app-initial-[^/\\]+\.js$/.test(name)), "共享账户额度 Bundle");
@@ -60,11 +63,12 @@ async function main() {
       .filter(file => /^webview[/\\]assets[/\\].*\.js$/.test(file)),
       readFile: readEntry };
     if (isRspackFrontend(virtual)) {
-      rspack = findRspackSidebarTarget(virtual);
+      const sidebar = findRspackSidebarTarget(virtual), target = findRspackUsageTarget(virtual);
+      rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
       source = rspack.source;
       origin = `${archive}:${rspack.file}#${rspack.id}`;
       if (args[0] === "--asar") {
-        assert.ok(source.includes(MARKER), "成品 ASAR 必须已包含额度补丁");
+        assert.ok(source.includes(MENU_MARKER), "成品 ASAR 必须已包含独立额度菜单补丁");
         assert.ok(rspack.chunkSource.includes(`from "../${MODULE}"`), "真实分块必须导入根目录渲染模块");
         const embedded = readEntry(path.join("webview", "assets", MODULE));
         assert.equal(embedded.replace(/\r\n/g, "\n"), fs.readFileSync(rendererPath, "utf8").replace(/\r\n/g, "\n"));
@@ -98,9 +102,9 @@ async function main() {
     assert.equal(rejected.status, "unexpected-shape");
     assert.match(rejected.reason, /账户额度导入链/);
   }
-  const result = patchSource(source, { relatedSources, rspack });
+  const result = rspack ? patchUsageMenuSource(source, rspack.usageContext) : patchSource(source, { relatedSources });
   assert.ok(["patched", "already-patched"].includes(result.status), result.reason);
-  assert.equal(patchSource(result.source).source, result.source, "重复应用必须幂等");
+  assert.equal((rspack ? patchUsageMenuSource(result.source) : patchSource(result.source)).source, result.source, "重复应用必须幂等");
   const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
   if (result.source.includes(RAIL_MARKER)) {
     const footer = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
@@ -131,12 +135,28 @@ async function main() {
   jsx.jsxs = jsx.jsx;
   const { renderSidebarUsage } = await import(rendererUrl);
   const context = { [jsxName]: jsx, [RENDER]: renderSidebarUsage };
+  const modules = new Map();
+  const moduleOf = id => {
+    if (!modules.has(id)) modules.set(id, {});
+    return modules.get(id);
+  };
   const bind = (expression, implementation) => {
     const node = expression.type === "SequenceExpression" ? expression.expressions.at(-1) : expression;
     if (node.type === "Identifier") context[node.name] = implementation;
     else {
-      assert.equal(node.type, "MemberExpression"); assert.equal(node.object.type, "Identifier");
-      (context[node.object.name] ??= {})[node.computed ? node.property.value : node.property.name] = implementation;
+      assert.equal(node.type, "MemberExpression");
+      let target;
+      if (node.object.type === "CallExpression") {
+        assert.equal(node.object.callee.type, "Identifier");
+        const id = literal(node.object.arguments[0]);
+        assert.equal(typeof id, "string");
+        context[node.object.callee.name] = moduleOf;
+        target = moduleOf(id);
+      } else {
+        assert.equal(node.object.type, "Identifier");
+        target = context[node.object.name] ??= {};
+      }
+      target[node.computed ? node.property.value : node.property.name] = implementation;
     }
   };
   bind(binding("auth").callee, () => state.auth);
@@ -156,43 +176,47 @@ async function main() {
         .replace(/\{(\w+)\}/g, (_, key) => values[key]),
   }));
   const usageReference = binding("usage").arguments[0];
-  if (usageReference.type === "MemberExpression" && usageReference.object.type === "CallExpression") {
-    context[usageReference.object.callee.name] = id => {
-      assert.equal(id, usageReference.object.arguments[0].value);
-      return { [usageReference.computed ? usageReference.property.value : usageReference.property.name]: atom };
-    };
-  } else bind(usageReference, atom);
+  bind(usageReference, atom);
   const initialize = account.body.body[0];
   if (initialize.type === "ExpressionStatement") bind(initialize.expression.callee, () => {});
   const bridgeSource = [outer, account].map(node => result.source.slice(node.start, node.end)).join("\n");
   vm.createContext(context);
   vm.runInContext(bridgeSource, context, { timeout: 2000 });
   const mount = unique(nodes(ast, node => node.type === "CallExpression" &&
-    node.arguments[0]?.name === COMPONENT), "真实头像插槽中的额度组件调用");
-  const host = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
-    node.start < mount.start && node.end > mount.end), "侧栏组件宿主");
-  const avatarSlot = unique(nodes(host, node => node.type === "VariableDeclarator" && node.init === mount), "头像插槽初始化");
-  const nativeButton = unique(nodes(host, node => node.type === "CallExpression" &&
-    node.arguments[1]?.type === "ObjectExpression" && ["compact", "uniform", "children"].every(name =>
-      node.arguments[1].properties.some(property => property.key?.name === name))), "原生账户菜单按钮");
-  const buttonProps = Object.fromEntries(nativeButton.arguments[1].properties
-    .filter(property => property.type === "Property")
-    .map(property => [property.key.name ?? property.key.value, property.value]));
-  const iconAlias = buttonProps.children.elements[1].name;
-  const iconForward = unique(nodes(host, node => node.type === "AssignmentExpression" &&
-    node.left?.name === iconAlias && node.right.type === "ConditionalExpression" &&
-    node.right.alternate?.name === avatarSlot.id.name), "原生按钮继续使用头像插槽");
-  assert.ok(iconForward);
-  const mountProps = Object.fromEntries(mount.arguments[1].properties.map(property => [property.key.name, property.value.name]));
-  const mountSource = result.source.slice(mount.start, mount.end);
+    node.arguments[0]?.name === COMPONENT), "真实额度展示挂载");
+  let nativeButton, buttonProps, iconAlias, render;
+  if (!rspack) {
+    const host = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
+      node.start < mount.start && node.end > mount.end), "侧栏组件宿主");
+    const avatarSlot = unique(nodes(host, node => node.type === "VariableDeclarator" && node.init === mount), "头像插槽初始化");
+    nativeButton = unique(nodes(host, node => node.type === "CallExpression" &&
+      node.arguments[1]?.type === "ObjectExpression" && ["compact", "uniform", "children"].every(name =>
+        node.arguments[1].properties.some(property => property.key?.name === name))), "原生账户菜单按钮");
+    buttonProps = Object.fromEntries(nativeButton.arguments[1].properties
+      .filter(property => property.type === "Property")
+      .map(property => [property.key.name ?? property.key.value, property.value]));
+    iconAlias = buttonProps.children.elements[1].name;
+    const iconForward = unique(nodes(host, node => node.type === "AssignmentExpression" &&
+      node.left?.name === iconAlias && node.right.type === "ConditionalExpression" &&
+      node.right.alternate?.name === avatarSlot.id.name), "原生按钮继续使用头像插槽");
+    assert.ok(iconForward);
+    const mountProps = Object.fromEntries(mount.arguments[1].properties.map(property => [property.key.name, property.value.name]));
+    const mountSource = result.source.slice(mount.start, mount.end);
+    render = (compact = true, hidden = false) => {
+      state.reads = 0;
+      context[mountProps.fallback] = fallback;
+      context[mountProps.compact] = compact;
+      context[mountProps.hidden] = hidden;
+      return vm.runInContext(mountSource, context, { timeout: 2000 });
+    };
+  } else {
+    assert.ok(!rspack.sidebar.source.includes(MARKER), "新版应保留原头像和两种侧栏入口，不能继续替换头像");
+    render = (compact = true, hidden = false) => {
+      state.reads = 0;
+      return context[COMPONENT]({ fallback, compact, hidden });
+    };
+  }
   const all = tree => !tree || typeof tree !== "object" ? [] : [tree, ...[tree.props?.children].flat(Infinity).flatMap(all)];
-  const render = (compact = true, hidden = false) => {
-    state.reads = 0;
-    context[mountProps.fallback] = fallback;
-    context[mountProps.compact] = compact;
-    context[mountProps.hidden] = hidden;
-    return vm.runInContext(mountSource, context, { timeout: 2000 });
-  };
   const value = tree => all(tree).find(node => node.props?.["data-codex-sidebar-usage-value"])?.props.children;
   const baseAuth = { authMethod: "chatgpt", accountId: "account", userId: "user" };
   const usage = used => ({ account_id: "account", user_id: "user", rate_limit: {
@@ -247,15 +271,57 @@ async function main() {
     Date.now = originalNow;
     delete state.usage.rate_limit.secondary_window;
   }
-  for (const node of nodes(nativeButton.arguments[1], node => node.type === "Identifier")) {
-    if (!(node.name in context)) context[node.name] = null;
+  if (rspack) {
+    // 执行真实原生菜单函数，验证展开和紧凑模式都在原按钮内显示数字，并保留菜单触发。
+    const shape = usageMenuShape(result.source);
+    const nativeShape = usageMenuShape(source);
+    for (const item of moduleImports(rspack)) {
+      const exports = moduleOf(item.id);
+      context[item.local] = exports;
+      if (item.local === jsxName) Object.assign(exports, jsx);
+      for (const node of nodes(shape.menu, node => node.type === "MemberExpression" &&
+        node.object.name === item.local)) {
+        const name = key(node.property);
+        if (name in exports) continue;
+        exports[name] = ["c", "useState", "gh", "Zp", "g", "rU"].includes(name) ? ({
+          c: size => Array(size).fill(Symbol.for("react.memo_cache_sentinel")),
+          useState: initial => [initial, value => { state.usageMenuOpen = value; }],
+          gh: () => ({ get: () => null }), Zp: () => () => {}, g: () => null,
+          rU: used => Math.max(0, Math.min(100, 100 - used)),
+        })[name] : props => ({ type: `native:${item.id}:${name}`, props });
+      }
+    }
+    for (const fn of ast.body.filter(node => node.type === "FunctionDeclaration" &&
+      ![shape.menu.id.name, COMPONENT, ACCOUNT_COMPONENT].includes(node.id.name))) {
+      context[fn.id.name] = props => ({ type: `native:${fn.id.name}`, props });
+    }
+    vm.runInContext(result.source.slice(shape.menu.start, shape.menu.end), context);
+    assert.equal(result.source.slice(shape.button.start, shape.button.end),
+      source.slice(nativeShape.button.start, nativeShape.button.end), "必须原样保留原生额度按钮");
+    assert.equal(result.source.slice(shape.dropdown.start, shape.dropdown.end),
+      source.slice(nativeShape.dropdown.start, nativeShape.dropdown.end), "必须原样保留原生下拉菜单");
+    for (const footer of [true, false]) {
+      const menu = context[shape.menu.id.name]({ footer, menu: { actions: [], rows: [] },
+        source: { kind: "included", heading: "Usage" }, usage: state.usage });
+      const button = menu.props.triggerButton;
+      assert.equal(button.props.pill, footer);
+      assert.equal(value(button.props.children), "81", "真实原生触发按钮内必须显示百分比");
+      assert.equal(all(button.props.children).filter(node => node.type === "svg").length, 1, "只保留我们的圆环图形");
+      assert.equal(typeof menu.props.onOpenChange, "function");
+      menu.props.onOpenChange(true);
+      assert.equal(state.usageMenuOpen, true, "原生菜单开关应继续生效");
+    }
+  } else {
+    for (const node of nodes(nativeButton.arguments[1], node => node.type === "Identifier")) {
+      if (!(node.name in context)) context[node.name] = null;
+    }
+    context[iconAlias] = tree;
+    bind(nativeButton.arguments[0], props => jsx.jsx("button", props));
+    context[buttonProps.onClick.name] = () => { state.menuOpened = true; };
+    const button = vm.runInContext(result.source.slice(nativeButton.start, nativeButton.end), context, { timeout: 2000 });
+    assert.equal(button.props.children[1], tree);
+    button.props.onClick(); assert.equal(state.menuOpened, true, "点击仍走原生账户菜单事件");
   }
-  context[iconAlias] = tree;
-  bind(nativeButton.arguments[0], props => jsx.jsx("button", props));
-  context[buttonProps.onClick.name] = () => { state.menuOpened = true; };
-  const button = vm.runInContext(result.source.slice(nativeButton.start, nativeButton.end), context, { timeout: 2000 });
-  assert.equal(button.props.children[1], tree);
-  button.props.onClick(); assert.equal(state.menuOpened, true, "点击仍走原生账户菜单事件");
   state.usage = usage(28); assert.equal(value(render()), "72", "不打开菜单也应读取最新共享状态");
   tree = render(false); assert.equal(value(tree), "72");
   assert.equal(tree.props.style.width, 24);
@@ -330,6 +396,6 @@ async function main() {
     assert.equal(patchSource(invalid).status, "unexpected-shape");
     assert.equal(patchSource(invalid).source, invalid);
   }
-  console.log(`侧栏额度功能验证通过：${origin}；头像插槽替换、原生菜单点击、常驻更新、未知/边界、双窗口、身份切换。未启动或修改 GUI。`);
+  console.log(`侧栏额度功能验证通过：${origin}；${rspack ? "原头像保留、展开及紧凑菜单按钮内显示圆环" : "头像插槽替换"}、原生菜单点击、常驻更新、未知/边界、双窗口、身份切换。未启动或修改 GUI。`);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
