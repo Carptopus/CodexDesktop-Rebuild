@@ -32,6 +32,30 @@ function hasMessageSender(node) {
     && key(node.left.expression.callee.property) === "createAcknowledgedSender"
     && node.right.type === "ArrowFunctionExpression";
 }
+function hasPreloadBootstrap(tree, props, electron) {
+  const candidates = [];
+  walk(tree, node => {
+    if (node.type !== "VariableDeclarator" || node.id.type !== "ObjectPattern" || node.init?.type !== "CallExpression") return;
+    const call = node.init, receiver = call.callee.object;
+    if (call.callee.type !== "MemberExpression" || key(call.callee.property) !== "sendSync"
+      || receiver?.type !== "MemberExpression" || receiver.object.name !== electron
+      || key(receiver.property) !== "ipcRenderer" || literal(call.arguments[0]) !== "codex_desktop:get-preload-bootstrap-info") return;
+    candidates.push(Object.fromEntries(node.id.properties.filter(prop => prop.type === "Property").map(prop => [key(prop.key), prop.value])));
+  });
+  if (candidates.length !== 1) return false;
+  const bindings = candidates[0];
+  const bound = (property, binding) => props[property]?.type === "Identifier"
+    && bindings[binding]?.type === "Identifier" && props[property].name === bindings[binding].name;
+  const appearance = (property, field) => props[property]?.type === "MemberExpression"
+    && props[property].object.type === "Identifier" && bindings.initialAppearance?.type === "Identifier"
+    && props[property].object.name === bindings.initialAppearance.name
+    && key(props[property].property) === field;
+  // 新版把原来的主题/Sentry 函数合为启动快照；核对数据来源，不能只按新属性名放行。
+  return bound("buildFlavor", "buildFlavor") && bound("initialDisplays", "displays")
+    && bound("sentryInitOptions", "sentryInitOptions")
+    && appearance("initialReducedMotionPreference", "reducedMotionPreference")
+    && appearance("initialOpaqueWindowSurfaceEnabled", "opaqueWindowSurfaceEnabled");
+}
 function patchMain(source) {
   const matches = [];
   walk(ast(source), (node, parents) => {
@@ -88,8 +112,8 @@ function patchPreload(source) {
   const objects = bridge.type === "ObjectExpression" ? [{ init: bridge }] : declarations.filter(node => node.id.name === bridge.name && node.init?.type === "ObjectExpression");
   if (imports.length !== 1 || objects.length !== 1) throw new Error("官方 preload Electron 依赖或桥对象缺失");
   const object = objects[0].init, props = properties(object);
-  if (!PRELOAD_CONTRACTS.every(name => name === "sendMessageFromView"
-    ? hasMessageSender(props[name]) : props[name]?.type === "ArrowFunctionExpression")) throw new Error("官方 preload 桥缺少当前必要通信契约");
+  const legacyContract = PRELOAD_CONTRACTS.slice(1).every(name => props[name]?.type === "ArrowFunctionExpression");
+  if (!hasMessageSender(props.sendMessageFromView) || !legacyContract && !hasPreloadBootstrap(tree, props, symbol)) throw new Error("官方 preload 桥缺少当前必要通信契约");
   const ipc = `${symbol}.ipcRenderer`;
   const injection = `,${PRELOAD_MARKER}rebuildSettings:{read:()=>${ipc}.sendSync(${JSON.stringify(CHANNELS.read)}),write:patch=>${ipc}.invoke(${JSON.stringify(CHANNELS.write)},patch),onChange:fn=>{if(typeof fn!=="function")throw new TypeError("本地外观配置监听器必须是函数");const listener=(_event,value)=>fn(value);${ipc}.on(${JSON.stringify(CHANNELS.changed)},listener);return()=>${ipc}.removeListener(${JSON.stringify(CHANNELS.changed)},listener)}}`;
   if (source.includes(PRELOAD_MARKER)) {

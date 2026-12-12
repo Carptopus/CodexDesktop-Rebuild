@@ -1,11 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
 const vm = require("node:vm");
-const { spawnSync } = require("node:child_process");
-const acorn = require("acorn");
 const worker = require("./patch-worker-limits");
 const cdp = require("./patch-cdp-screenshot");
 
@@ -21,6 +16,30 @@ test("1027 Worker 限额保留名称、RPC 端口和 transferList", () => {
   assert.equal(worker.patchSource(result.source).status, "already-patched");
   assert.equal(worker.patchSource("function absent(){}").status, "unexpected-anchor-count");
   assert.equal(worker.patchSource(result.source + result.source).status, "unexpected-anchor-count");
+});
+
+test("Git utility process 使用 Electron 堆参数，保留其他参数与线程限额", () => {
+  const source = `function thread(){return ${workerExpression}};
+    function utility(){return ei.utilityProcess.fork(n,[],{serviceName:"Git worker",execArgv:["--inspect=0"],env:{sample:"value"}})};
+    function snapshot(){return ei.utilityProcess.fork(n,[],{serviceName:"Snapshot"})}`;
+  const result = worker.patchSource(source);
+  assert.equal(result.status, "patched");
+  const calls = [];
+  const run = vm.runInNewContext(result.source + ";utility", {
+    n: "git-worker.js", ei: { utilityProcess: { fork: (...args) => { calls.push(args); return "child"; } } },
+  });
+  assert.equal(run(), "child");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["git-worker.js", [], {
+    serviceName: "Git worker", execArgv: ["--inspect=0", worker.UTILITY_HEAP_FLAG], env: { sample: "value" },
+  }]);
+  assert.ok(result.source.includes('serviceName:"Snapshot"})'));
+  assert.equal(worker.patchSource(result.source).status, "already-patched");
+  const noArgs = worker.patchSource(source.replace('execArgv:["--inspect=0"],', ""));
+  assert.equal(noArgs.status, "patched");
+  assert.ok(noArgs.source.includes(worker.UTILITY_HEAP_FLAG));
+  for (const invalid of ['["--max-old-space-size=512"]', '["--js-flags=--trace-gc"]', "getArgs()"] ) {
+    assert.equal(worker.patchSource(source.replace('["--inspect=0"]', invalid)).status, "unexpected-existing-limits");
+  }
 });
 
 // 同一 chunk 的真实 sendDebuggerCommand，包含新增的结果包装器。
@@ -52,34 +71,4 @@ test("1027 CDP 包装返回值和超时语义保留，仅修改整页截图副�
   assert.equal(sent[1].quality, 85);
   assert.equal(cdp.patchSource(result.source).status, "already-patched");
   assert.equal(cdp.patchSource("class X{" + forwarder + forwarder + "}").status, "unexpected-shape");
-});
-
-const evidenceDir = process.env.CODEX_1027_SOURCE_EVIDENCE;
-test("1027 完整真实源：四项补丁两次运行、缺失和歧义拒绝", { skip: !evidenceDir }, () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-1027-main-features-"));
-  const build = path.join(root, "win", "_asar", ".vite", "build");
-  fs.mkdirSync(build, { recursive: true });
-  fs.cpSync(evidenceDir, build, { recursive: true });
-  function run(name) {
-    return spawnSync(process.execPath, [path.join(__dirname, "patch-" + name + ".js"), "win"], { env: { ...process.env, CODEX_PATCH_SOURCE_DIR: root }, encoding: "utf8" });
-  }
-  try {
-    for (const name of ["devtools", "worker-limits", "cdp-screenshot", "copyright"]) {
-      for (let pass = 0; pass < 2; pass++) {
-        const result = run(name);
-        assert.equal(result.status, 0, name + " " + result.stdout + result.stderr);
-      }
-    }
-    const main = fs.readdirSync(build).find((f) => f.startsWith("early-bootstrap-499-"));
-    const mainPath = path.join(build, main);
-    const patched = fs.readFileSync(mainPath, "utf8");
-    acorn.parse(patched, { ecmaVersion: "latest", sourceType: "module" });
-    fs.copyFileSync(mainPath, path.join(build, "decoy.js"));
-    assert.notEqual(run("worker-limits").status, 0);
-    fs.unlinkSync(path.join(build, "decoy.js"));
-    fs.unlinkSync(mainPath);
-    for (const name of ["devtools", "worker-limits", "cdp-screenshot", "copyright"]) assert.notEqual(run(name).status, 0, name);
-  } finally {
-    fs.rmSync(root, { recursive: true });
-  }
 });

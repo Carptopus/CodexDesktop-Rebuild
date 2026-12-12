@@ -76,7 +76,8 @@ async function inspectComponents(app, originalApp, output) {
   const cua = path.join(resources, "cua_node", "bin");
   const cuaImport = run(path.join(cua, "node.exe"), ["--input-type=module", "-e", 'await import("@oai/sky"); console.log("CUA_IMPORT_OK")'], cua, env);
   if (!cuaImport.includes("CUA_IMPORT_OK")) throw new Error("CUA 原生组件加载未通过");
-  return { passed: true, binaries, codeModeHelp, rgVersion, rgSearch: search, cuaImport,
+  const browserRuntime = await require("./browser-runtime-smoke").verifyBrowserRuntime(resources);
+  return { passed: true, binaries, codeModeHelp, rgVersion, rgSearch: search, cuaImport, browserRuntime,
     note: "基础启动/加载检查通过，尚不代表实际代码模式任务或 GUI 业务验收通过" };
 }
 

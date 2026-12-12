@@ -374,14 +374,27 @@ function patchRspackThreePartSource(source, ast, branch, sequence) {
       guarded.right?.type !== "SequenceExpression" || guarded.right.expressions.length !== 2) {
     throw new Error("Rspack MCP 三段刷新守卫结构异常");
   }
-  const inventoryCall = guarded.right.expressions[0];
+  const inventoryTrigger = guarded.right.expressions[0];
   const mentionCall = guarded.right.expressions[1];
-  if (inventoryCall?.type !== "CallExpression" || inventoryCall.callee?.type !== "Identifier" ||
-      inventoryCall.arguments.length !== 0 || mentionCall?.type !== "CallExpression" ||
+  if (mentionCall?.type !== "CallExpression" ||
       mentionCall.callee?.type !== "Identifier" || mentionCall.arguments.length !== 1 ||
       !text(mentionCall.arguments[0]).includes("mention-discovery")) {
     throw new Error("Rspack MCP 三段轻量刷新调用结构异常");
   }
+
+  // 26.1209 在 inventory 防抖触发前增加了认证前置条件，该表达式必须原样保留。
+  const inventoryName = inventoryTrigger?.type === "CallExpression"
+    && inventoryTrigger.callee?.type === "Identifier"
+    && inventoryTrigger.arguments.length === 0
+    ? inventoryTrigger.callee.name
+    : inventoryTrigger?.type === "LogicalExpression"
+      && inventoryTrigger.operator === "&&"
+      && inventoryTrigger.right?.type === "CallExpression"
+      && inventoryTrigger.right.callee?.type === "Identifier"
+      && inventoryTrigger.right.arguments.length === 0
+      ? inventoryTrigger.right.callee.name
+      : null;
+  if (!inventoryName) throw new Error("Rspack MCP 三段 inventory 触发结构异常");
 
   const mentionKey = mentionCall.arguments[0];
   if (mentionKey?.type !== "ArrayExpression" || mentionKey.elements.length !== 3 ||
@@ -423,7 +436,7 @@ function patchRspackThreePartSource(source, ast, branch, sequence) {
   const stateBinding = rspackBinding(owner, inventoryState);
   const activeBinding = rspackBinding(owner, guarded.left.callee.name);
   const refreshBinding = rspackBinding(owner, refreshName);
-  const deferredInventoryBinding = rspackBinding(owner, inventoryCall.callee.name);
+  const deferredInventoryBinding = rspackBinding(owner, inventoryName);
   const directInventoryBinding = rspackBinding(owner, directInventoryName);
   const activeText = source.slice(activeBinding.init.start, activeBinding.init.end);
   const refreshText = source.slice(refreshBinding.init.start, refreshBinding.init.end);
@@ -438,6 +451,10 @@ function patchRspackThreePartSource(source, ast, branch, sequence) {
       ? null : "query refresh",
     deferredText.includes("=>") && deferredText.includes(inventoryState) &&
       deferredText.includes(`${directInventoryName}(`) ? null : "deferred inventory",
+    nodes(owner.body, node => node.type === "CallExpression"
+      && propertyName(node.callee) === "cancel"
+      && node.callee.object?.name === inventoryName).length === 1
+      ? null : "inventory cancel",
     ["installed-inventory", "installed"].every(term => directText.includes(term))
       ? null : "direct inventory",
   ].filter(Boolean);
@@ -452,10 +469,20 @@ function patchRspackThreePartSource(source, ast, branch, sequence) {
   const toolsKey = `[...${base},${host},\`toolsAndAuthOnly\`]`;
   const toolsCall = `${refreshName}(${toolsKey})`;
   const fullStale = `${queryClient}.invalidateQueries({queryKey:[...${base},${host}],predicate:({queryKey:e})=>e.length===${base}.length+2&&e[${base}.length+1]===\`full\`,refetchType:\`none\`})${MARKER}`;
-  const schedule = `(${readyText}||${scopedText})&&(${readyText}&&(${text(accumulation)},__codexMcpThreadReadyPending=!0),${timer}??=setTimeout(()=>{${timer}=void 0;let __codexReady=__codexMcpThreadReadyPending;__codexMcpThreadReadyPending=!1;${text(guarded.left)}&&(${toolsCall},__codexReady&&${text(inventoryCall)},${text(mentionCall)},${fullStale})},${REFRESH_DELAY_MS}))`;
+  const schedule = `(${readyText}||${scopedText})&&(${readyText}&&(${text(accumulation)},__codexMcpThreadReadyPending=!0),${timer}??=setTimeout(()=>{${timer}=void 0;let __codexReady=__codexMcpThreadReadyPending;__codexMcpThreadReadyPending=!1;${text(guarded.left)}&&(${toolsCall},__codexReady&&${text(inventoryTrigger)},${text(mentionCall)},${fullStale})},${REFRESH_DELAY_MS}))`;
   const globalInventoryTest = `null==${notification}.params.threadId&&${globalReadyTest}`;
   const replacement = `${text(hook)},${schedule},${globalInventoryTest}&&${globalInventoryCall},${text(scoped.alternate)}`;
   let next = source.slice(0, sequence.start) + replacement + source.slice(sequence.end);
+  for (const [name, preserved] of [
+    ["认证前置 hook", text(hook)],
+    ["inventory 触发", text(inventoryTrigger)],
+    ["global inventory", globalInventoryCall],
+    ["thread 范围刷新", text(scoped.alternate)],
+  ]) {
+    if (!next.includes(preserved)) {
+      throw new Error(`Rspack MCP 三段通知保留逻辑缺失：${name}（${preserved.slice(0, 160)}）`);
+    }
+  }
   next = next.slice(0, owner.body.start + 1) +
     "let __codexMcpThreadReadyPending=!1;" + next.slice(owner.body.start + 1);
   validatePatchedSource(next);

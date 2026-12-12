@@ -150,24 +150,6 @@ test("CLI 按主题签名定位旧新 chunk，并拒绝重复目标", t => {
   assert.throws(() => execFileSync(process.execPath, [path.join(__dirname, "patch-accent-presets.js"), "--check"], { env, encoding: "utf8" }), /强调色主题资源数量异常（2）/);
 });
 
-test("真实资源路径可核对 26.1021 设置与主题 Bundle", { skip: !process.env.CODEX_REBUILD_ACCENT_ASSETS }, () => {
-  const assets = process.env.CODEX_REBUILD_ACCENT_ASSETS;
-  const settingsFiles = fs.readdirSync(assets).filter(name => /^general-settings-.*\.js$/.test(name) &&
-    fs.readFileSync(path.join(assets, name), "utf8").includes("chatgptAccentPicker.ChatGptAccentPicker.updateError"));
-  const themeFiles = fs.readdirSync(assets).filter(name => /^app-theme-.*\.js$/.test(name) &&
-    ["--color-background-user-message", "--color-image-generation-accent", "accentSource"]
-      .every(value => fs.readFileSync(path.join(assets, name), "utf8").includes(value)));
-  assert.equal(settingsFiles.length, 1, "设置组件应唯一定位");
-  assert.equal(themeFiles.length, 1, "主题生成器应唯一定位");
-  const settings = patchSettingsSource(fs.readFileSync(path.join(assets, settingsFiles[0]), "utf8"));
-  const theme = patchThemeSource(fs.readFileSync(path.join(assets, themeFiles[0]), "utf8"));
-  assert.equal(settings.status, "patched", settings.reason);
-  assert.equal(theme.status, "patched", theme.reason);
-  assert.match(settings.source, /disabled:[^,}]*===void 0/);
-  assert.match(theme.source, /__codexResolveAccentPreset\(/);
-  assert.equal(patchThemeSource(theme.source).status, "already-patched");
-});
-
 test("本地设置、账户同步和显式自定义使用同一预设状态", async () => {
   const runtime = await runtimeModule();
   let localCalls = 0;

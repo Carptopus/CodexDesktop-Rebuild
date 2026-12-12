@@ -92,7 +92,7 @@ function verifyModernQuota(target, metadata, selector) {
   const source = quota.patchRspackQuotaCaller(target.source, {
     providerModule: metadata.module.id, providerExport: metadata.exported,
     selectorModule: selector.module.id, selectorExport: selector.exported,
-    imports: moduleImports(target),
+    imports: moduleImports(target), requireName: target.requireName,
   });
   assert.equal(source, target.source, "新版额度调用方必须已完整应用补丁");
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
@@ -104,15 +104,44 @@ function verifyModernQuota(target, metadata, selector) {
     && node.right.type === "CallExpression" && node.right.callee.name === helper.id.name), "新版额度调用");
   const [input, lookup, configBinding, controllerBinding] = assignment.right.arguments;
   assert.equal(lookup.type, "CallExpression");
-  const read = lookup.callee.type === "SequenceExpression" ? lookup.callee.expressions.at(-1) : lookup.callee;
+  const providerImport = unique(moduleImports(target).filter(item => item.id === metadata.module.id),
+    "新版额度 Provider 依赖");
+  const atomLookup = unique(nodes(lookup, node => node.type === "CallExpression" &&
+    node.arguments.length === 2 && node.arguments[0]?.type === "MemberExpression" &&
+    node.arguments[0].object.name === providerImport.local &&
+    property(node.arguments[0]) === metadata.exported), "新版会话 Provider 选择器");
+  const read = atomLookup.callee.type === "SequenceExpression"
+    ? atomLookup.callee.expressions.at(-1) : atomLookup.callee;
   assert.equal(read.type, "MemberExpression");
-  const [atom, conversation] = lookup.arguments;
-  const invoke = (reasons, threadProvider, config, controller) => vm.runInNewContext(
-    `${text(source, endpointHelper)}\n${text(source, helper)}\n${text(source, assignment)}`, {
-      URL, [read.object.name]: { [property(read)]: () => threadProvider },
-      [atom.object.name]: { [property(atom)]: {} }, [conversation.name]: "thread",
+  const [atom, conversation] = atomLookup.arguments;
+  const wrapped = lookup !== atomLookup;
+  const wrapper = wrapped && (lookup.callee.type === "SequenceExpression"
+    ? lookup.callee.expressions.at(-1) : lookup.callee);
+  if (wrapped) {
+    assert.equal(wrapper.type, "MemberExpression");
+    assert.equal(lookup.arguments.length, 1);
+    assert.equal(lookup.arguments[0], atomLookup, "会话 Provider 必须复用真实资格读取包装");
+  }
+  const invoke = (reasons, threadProvider, config, controller) => {
+    const atomValue = {};
+    const context = {
+      URL, [atom.object.name]: { [property(atom)]: atomValue }, [conversation.name]: "thread",
       [input.name]: reasons, [configBinding.name]: config, [controllerBinding.name]: controller,
-    }, { timeout: 1000 });
+    };
+    const namespace = name => context[name] ??= {};
+    namespace(read.object.name)[property(read)] = (actualAtom, id) => {
+      assert.equal(actualAtom, atomValue);
+      assert.equal(id, "thread");
+      return wrapped ? { providerValue: threadProvider } : threadProvider;
+    };
+    if (wrapped) namespace(wrapper.object.name)[property(wrapper)] = value => {
+      assert.equal(typeof value, "object");
+      return value.providerValue;
+    };
+    return vm.runInNewContext(
+      `${text(source, endpointHelper)}\n${text(source, helper)}\n${text(source, assignment)}`,
+      context, { timeout: 1000 });
+  };
   for (const [name, provider, endpoint, extra, expected] of QUOTA_SCENARIOS) {
     const config = { isConfigDataPending: !!extra.pending, resolvedConfig: {
       model_provider: provider, model_providers: { local: { base_url: endpoint, requires_openai_auth: true } },
@@ -328,7 +357,8 @@ function verifyMcpThreePart(target) {
   const hook = /^case"mcpServer\/startupStatus\/updated":([A-Za-z_$][\w$]*)\(\)&&([A-Za-z_$][\w$]*)\?\./
     .exec(branchText);
   const active = /;([A-Za-z_$][\w$]*)\(\)&&/.exec(branchText);
-  const helper = /__codexReady&&([A-Za-z_$][\w$]*)\(\)/.exec(branchText);
+  const helper = /__codexReady&&(?:\(0,[\w$]+\.[\w$]+\)\([\w$]+\)&&)?([A-Za-z_$][\w$]*)\(\)/.exec(branchText);
+  const prerequisite = /__codexReady&&\(0,([\w$]+)\.([\w$]+)\)\(([\w$]+)\)&&/.exec(branchText);
   const threadSet = /([A-Za-z_$][\w$]*)\.add\(/.exec(branchText)?.[1];
   const helperImport = /\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(n\.params\.name\)/
     .exec(branchText);
@@ -369,6 +399,11 @@ function verifyMcpThreePart(target) {
     [threadTimer]: undefined,
     setTimeout: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
   });
+  let prerequisiteCalls = 0;
+  if (prerequisite) {
+    (context[prerequisite[1]] ??= {})[prerequisite[2]] = () => { prerequisiteCalls++; return true; };
+    context[prerequisite[3]] = "local";
+  }
   vm.runInContext(`globalThis.listener=(${text(source, listener)});`, context);
   const notify = (threadId, name = "plugin") => context.listener({
     method: "mcpServer/startupStatus/updated", params: { threadId, name, status: "ready" },
@@ -381,6 +416,7 @@ function verifyMcpThreePart(target) {
   assert.equal(timers.filter(timer => timer.delay === 0).length, 1);
   assert.equal(hookCalls, 4);
   timers.find(timer => timer.delay === 250).callback();
+  if (prerequisite) assert.equal(prerequisiteCalls, 1, "保留 thread-ready 的 inventory 前置条件");
   assert.deepEqual(calls.filter(call => call[0] === "inventory"), [
     ["inventory", "plugin"], ["inventory", undefined],
   ]);
@@ -396,7 +432,7 @@ function verifyMcpThreePart(target) {
   assert.equal(thread.predicate({ queryKey: ["mcp", "local", "thread", "thread-a", "full"] }), true);
   assert.equal(thread.predicate({ queryKey: ["mcp", "local", "thread", "thread-b", "full"] }), false);
 
-  calls.length = 0; timers.length = 0;
+  calls.length = 0; timers.length = 0; prerequisiteCalls = 0;
   notifyStatus(null, "failed"); notifyStatus(null, "cancelled");
   assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
   timers.find(timer => timer.delay === 250).callback();
@@ -405,6 +441,7 @@ function verifyMcpThreePart(target) {
   "failed/cancelled 的 global 非 starting 通知仍必须进入轻量刷新限流");
   assert.equal(calls.some(call => call[0] === "inventory"), false,
     "非 ready global 通知不得额外刷新 inventory");
+  assert.equal(prerequisiteCalls, 0, "failed/cancelled 不额外触发 inventory 前置条件");
   return true;
 }
 
@@ -676,14 +713,19 @@ function verifyReading(index, settingsTarget) {
   assert.match(settingsTarget.source, /jsx\)\(__CodexRebuildReadingWidth/);
   assert.match(settingsTarget.source, /codex-rebuild-reading-width:visual-card/);
   const entries = findFrontendModules(index.assets, {
-    all: ["thread-content-responsive-max-width", "@max-thread-expanded/app-shell-main-content:"],
+    all: ["thread-content-responsive-max-width"],
+    any: ["@container/app-shell-main-content", "@max-thread-expanded/app-shell-main-content:"],
   });
   assert.ok(entries.length, "正文响应宽度入口模块必须存在");
   for (const target of entries) {
     assert.match(target.chunkSource, /import "\.\.\/codex-rebuild-reading-width\.js";/,
       `${target.file}: 正文入口必须加载阅读宽度 runtime`);
   }
+  const dialog = reading.findRspackDialogTarget(index.assets);
   const dialogs = index.copies("codex-rebuild-dialog-default", "对话框尺寸");
+  assert.equal(dialogs.length, 1, "仅真实桌面对话框尺寸模块应包含扩宽标记");
+  assert.equal(dialogs[0].file, dialog.file);
+  assert.equal(dialogs[0].id, dialog.id, "不能用嵌入 guest 的同名样式代替桌面对话框");
   for (const target of dialogs) {
     assert.equal(reading.patchDialogs(target.source), target.source,
       "对话框尺寸必须已是完整补丁");
@@ -813,4 +855,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { moduleIndex, verifyMcp, verifyRspackFrontend };
+module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyRspackFrontend };

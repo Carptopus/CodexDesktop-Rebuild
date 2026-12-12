@@ -1,9 +1,14 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
-const { patchSettings } = require("./patch-reading-layout");
+const { parse } = require("acorn");
+const { nodes, unique } = require("./patch-ast-util");
+const { findFrontendModules, moduleExports, moduleImports } = require("./rspack-util");
+const { findRspackDialogTarget, patchDialogs, patchSettings } = require("./patch-reading-layout");
 
 async function readingModule() {
   return import(pathToFileURL(path.join(__dirname, "runtime", "reading-width.mjs")).href);
@@ -129,4 +134,148 @@ test("26.1201 使用原生设置行要求的 entry 渲染本地标题", () => {
   assert.equal(row.anchored, false);
   assert.equal(row.description, "说明");
   assert.equal(row.control, 42);
+});
+
+function executeGeneratedSettings(source, bindings) {
+  const row = source.indexOf("function __CodexRebuildReadingRow");
+  const start = row >= 0 ? row : source.indexOf("function __CodexRebuildReadingWidth");
+  assert.ok(start >= 0);
+  const context = {
+    ...bindings,
+    Symbol,
+    __renderCodexReadingWidth: (...args) => args,
+  };
+  return vm.runInNewContext(`${source.slice(start)}\n__CodexRebuildReadingWidth()`, context);
+}
+
+test("26.1209 生成的外观入口实际调用阅读设置函数", () => {
+  const source = settingsSource().split("function Font()")[0].replace(
+    "children:[null]", 'children:[(0,e.jsx)(L.GC,{entry:prefs.contrast,size:"compact",control:intl.formatMessage({id:"contrast"})})]',
+  ).replace("return(0,e.jsx)(Card", "const intl=(0,x.A)();return(0,e.jsx)(Card");
+  const patched = patchSettings(source);
+  const react = {
+    Fragment: Symbol("Fragment"),
+    useState: initial => [typeof initial === "function" ? initial() : initial, () => {}],
+    useEffect: () => {},
+  };
+  const ui = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+  const args = executeGeneratedSettings(patched, {
+    L: { GC: function NativeRow() {} },
+    e: ui,
+    r: react,
+    x: { A: () => ({ locale: "zh-CN" }) },
+  });
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(typeof args[2], "function");
+  assert.equal(args[3].locale, "zh-CN");
+  const row = args[2]({ label: "正文宽度", control: 42 });
+  assert.equal(row.props.entry.title.localizedText, "正文宽度");
+  assert.equal(row.props.anchored, false);
+  assert.equal(row.props.control, 42);
+});
+
+function executeDialogSizeRenderer(source) {
+  const names = ["default", "narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"];
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
+  const mapping = unique(nodes(ast, node => node.type === "ObjectExpression"
+    && names.every(name => node.properties.some(property => property.type === "Property"
+      && (property.key?.name ?? property.key?.value) === name))), "真实对话框尺寸对象");
+  const declaration = unique(nodes(ast, node => node.type === "VariableDeclarator"
+    && node.init === mapping && node.id?.type === "Identifier"), "真实对话框尺寸变量");
+  const name = declaration.id.name;
+  const renderer = unique(nodes(ast, node => node.type === "FunctionDeclaration"
+    && source.slice(node.start, node.end).includes(`Object.hasOwn(${name},`)
+    && source.slice(node.start, node.end).includes(`${name}.default`)), "真实对话框尺寸渲染器");
+  const selection = unique(nodes(renderer, node =>
+    (node.type === "VariableDeclarator" || node.type === "AssignmentExpression")
+    && (node.init ?? node.right)?.type === "SequenceExpression"
+    && source.slice((node.init ?? node.right).start, (node.init ?? node.right).end)
+      .includes(`Object.hasOwn(${name},`)), "真实对话框尺寸选择");
+  const selectionSource = selection.init ?? selection.right;
+  const classNames = (...values) => values.filter(Boolean).join(" ");
+  const value = new Function("A", "c", `return (${source.slice(mapping.start, mapping.end)});`)({
+    A: {
+      catalogSetup: "catalog-setup",
+      splitCatalog: "split-catalog",
+      editor: "_editor_native_",
+      responsiveSheet: "responsive-sheet",
+      edgeToEdgeSheet: "edge-to-edge-sheet",
+    },
+  }, { A: classNames });
+  const render = new Function("I", "k", "eb", "c",
+    `let o,eT;return (${source.slice(selectionSource.start, selectionSource.end)});`
+  );
+  return (size, variant = "default") => render(value, size, variant, { A: classNames });
+}
+
+const dialogEvidence = process.env.CODEX_REBUILD_READING_EVIDENCE;
+test("26.1209 完整官方资源上的设置、正文与真实桌面对话框函数回归", {
+  skip: !dialogEvidence && "未提供 26.1209 完整 assets 目录",
+}, () => {
+  assert.ok(fs.existsSync(dialogEvidence), `完整资源目录不存在：${dialogEvidence}`);
+  const target = findRspackDialogTarget(dialogEvidence);
+  assert.equal(target.id, "fUne");
+  assert.equal(path.basename(target.file), "897228.23e5da3446.js");
+  const fileHash = crypto.createHash("sha256")
+    .update(fs.readFileSync(target.file)).digest("hex");
+  assert.equal(fileHash, "1454e830dc8069d4e7beadf253754dfc2cf859162638f5ac7050a6076ea26e66");
+
+  const initializeApp = unique(findFrontendModules(dialogEvidence, {
+    all: ["fUne", "initializeApp"],
+  }), "26.1209 Desktop 初始化入口");
+  assert.ok(moduleImports(initializeApp).some(module => module.id === "fUne"));
+  assert.ok(moduleExports(initializeApp).some(entry => entry.exported === "initializeApp"));
+  const guest = unique(findFrontendModules(dialogEvidence, {
+    all: ["loadDashboardSourcesGuest", "pinEntry", "xxwide"],
+  }), "Dashboard guest 反例");
+  assert.notEqual(guest.file, target.file);
+  assert.throws(() => patchDialogs(guest.source), /真实桌面对话框尺寸映射/);
+
+  const settings = unique(findFrontendModules(dialogEvidence, {
+    all: ["settings.appearance.visualStyle", "chatgptAccentPicker.ChatGptAccentPicker.updateError"],
+  }), "26.1209 外观模块");
+  const settingsPatched = patchSettings(settings.source);
+  assert.equal(patchSettings(settingsPatched), settingsPatched);
+  const react = {
+    Fragment: Symbol("Fragment"),
+    useState: initial => [typeof initial === "function" ? initial() : initial, () => {}],
+    useEffect: () => {},
+  };
+  const ui = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+  const args = executeGeneratedSettings(settingsPatched, {
+    F: { GC: function NativeRow() {} },
+    s: ui,
+    x: react,
+    y: { A: () => ({ locale: "zh-CN" }) },
+  });
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(typeof args[2], "function");
+  assert.equal(args[3].locale, "zh-CN");
+  const row = args[2]({ label: "正文宽度", control: 42 });
+  assert.equal(row.props.entry.title.localizedText, "正文宽度");
+  assert.equal(row.props.anchored, false);
+
+  const entries = findFrontendModules(dialogEvidence, {
+    all: ["thread-content-responsive-max-width"],
+    any: ["@container/app-shell-main-content", "@max-thread-expanded/app-shell-main-content:"],
+  });
+  assert.ok(entries.length);
+  const outputFiles = [settings.file, ...entries.map(module => module.file), target.file];
+  assert.equal(new Set(outputFiles).size, outputFiles.length);
+
+  const dialogsPatched = patchDialogs(target.source);
+  assert.equal(patchDialogs(dialogsPatched), dialogsPatched);
+  const render = executeDialogSizeRenderer(dialogsPatched);
+  for (const name of ["default", "narrow", "feature", "compact", "wide", "xwide", "xxwide"]) {
+    assert.equal(render(name), `codex-rebuild-dialog-${name}`);
+  }
+  assert.equal(render("editor"), "_editor_native_ codex-rebuild-dialog-editor");
+  assert.equal(render("unknown"), "codex-rebuild-dialog-default");
+  assert.equal(render("wide", "image"), "inset-0 flex h-full w-full flex-col");
+
+  const afterHash = crypto.createHash("sha256")
+    .update(fs.readFileSync(target.file)).digest("hex");
+  assert.equal(afterHash, fileHash);
 });

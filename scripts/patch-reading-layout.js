@@ -9,6 +9,8 @@ const { nodes, unique, applyEdits } = require("./patch-ast-util");
 const MODULE = "codex-rebuild-reading-width.js";
 const MARKER = "__CodexRebuildReadingWidth";
 const PLACEMENT_MARKER = "/* codex-rebuild-reading-width:visual-card */";
+const DIALOG_SIZE_NAMES = ["narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"];
+const DIALOG_MAPPING_NAMES = ["default", ...DIALOG_SIZE_NAMES];
 
 function walk(node, visit) {
   if (!node || typeof node !== "object") return;
@@ -21,53 +23,96 @@ function walk(node, visit) {
 function key(node) { return node?.name ?? node?.value; }
 function literal(node) { return node?.type === "Literal" ? node.value : node?.type === "TemplateLiteral" && !node.expressions.length ? node.quasis[0].value.cooked : null; }
 
+function dialogSizeMapping(source) {
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
+  const mappings = nodes(ast, node => {
+    if (node.type !== "ObjectExpression") return false;
+    const names = new Set(node.properties.filter(property => property.type === "Property").map(property => key(property.key)));
+    return DIALOG_MAPPING_NAMES.every(name => names.has(name));
+  });
+  const associated = mappings.map(mapping => {
+    const declarations = nodes(ast, node => node.type === "VariableDeclarator"
+      && node.init === mapping && node.id?.type === "Identifier");
+    if (declarations.length !== 1) return null;
+    const name = declarations[0].id.name;
+    const renderers = nodes(ast, node => {
+      if (node.type !== "FunctionDeclaration") return false;
+      const text = source.slice(node.start, node.end);
+      return text.includes(`Object.hasOwn(${name},`) && text.includes(`${name}.default`);
+    });
+    return renderers.length === 1 ? { mapping, name, renderer: renderers[0] } : null;
+  }).filter(Boolean);
+  if (associated.length !== 1) {
+    throw new Error(`真实桌面对话框尺寸映射无法唯一关联（${associated.length}）`);
+  }
+  return associated[0];
+}
+
+function desktopDialogFactory(source) {
+  const mapping = dialogSizeMapping(source);
+  const createsDialog = nodes(mapping.renderer, node => {
+    const value = literal(node);
+    return typeof value === "string" && value.split(/\s+/).includes("codex-dialog");
+  }).length > 0;
+  if (!createsDialog) throw new Error("真实桌面对话框尺寸映射缺少 codex-dialog 创建逻辑");
+  return mapping;
+}
+
+function findRspackDialogTarget(directory) {
+  const targets = findFrontendModules(directory, {
+    all: ["pinEntry", "xxwide", "Object.hasOwn("],
+    test: source => {
+      try {
+        desktopDialogFactory(source);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  });
+  if (targets.length !== 1) throw new Error(`真实桌面对话框尺寸模块数量异常（${targets.length}）`);
+  return targets[0];
+}
+
 function patchDialogs(source) {
   if (source.includes("export const __webpack_modules__=")) throw new Error("应传入对话框模块工厂正文");
-  if (source.includes("codex-rebuild-dialog-default")) return source;
-  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
-  const functions = ast.body.filter(node => node.type === "FunctionDeclaration" && node.params.length === 1 && node.body.body.length === 1
-    && node.body.body[0].type === "ReturnStatement" && ["narrow", "compact", "wide", "xwide", "xxwide", "editor"].every(value => source.slice(node.start, node.end).includes(`\`${value}\``))
-    && source.slice(node.start, node.end).includes("w-[380px]"));
-  if (!functions.length) {
-    const branches = nodes(ast, node => node.type === "ConditionalExpression" &&
-      node.test.type === "BinaryExpression" && ["narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"].includes(literal(node.test.left)) && typeof literal(node.consequent) === "string");
-    if (branches.length !== 7 || new Set(branches.map(branch => literal(branch.test.left))).size !== 7) {
-      throw new Error("原生内联对话框尺寸映射结构未知");
-    }
-    const edits = branches.map(branch => {
-      const size = literal(branch.test.left), classes = literal(branch.consequent);
-      if (size === "editor" && /^editor-[\w-]+$/.test(classes)) {
-        // 原生 CSS Module 同时设置宽高，扩宽时保留它的高度和 Electron 限制。
-        return { start: branch.consequent.start, end: branch.consequent.end, text: JSON.stringify(`${classes} codex-rebuild-dialog-editor`) };
+  const { mapping } = dialogSizeMapping(source);
+  const properties = new Map(mapping.properties
+    .filter(property => property.type === "Property")
+    .map(property => [key(property.key), property]));
+  const markerFor = name => `codex-rebuild-dialog-${name}`;
+  const existing = DIALOG_MAPPING_NAMES.filter(name => source.slice(
+    properties.get(name).value.start,
+    properties.get(name).value.end,
+  ).includes(markerFor(name)));
+  if (existing.length === DIALOG_MAPPING_NAMES.length) return source;
+  if (existing.length) throw new Error(`阅读布局对话框标记不完整：${DIALOG_MAPPING_NAMES.filter(name => !existing.includes(name)).join(",")}`);
+  const edits = DIALOG_MAPPING_NAMES.map(name => {
+    const value = properties.get(name).value;
+    const marker = markerFor(name);
+    if (name === "editor") {
+      const classes = literal(value);
+      if (typeof classes === "string") {
+        return { start: value.start, end: value.end, text: JSON.stringify(`${classes} ${marker}`) };
       }
-      if (!/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/.test(classes)) throw new Error(`对话框 ${size} 宽度结构未知`);
-      const replaced = classes.replace(/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/, " codex-rebuild-dialog-" + size).trim();
-      return { start: branch.consequent.start, end: branch.consequent.end, text: JSON.stringify(replaced) };
-    });
-    const defaults = nodes(ast, node => literal(node) === "w-130");
-    const fallback = unique(defaults, "默认对话框宽度");
-    edits.push({start:fallback.start,end:fallback.end,text:'"codex-rebuild-dialog-default"'});
-    return applyEdits(source, edits);
-  }
-  if (functions.length !== 1) throw new Error("原生对话框尺寸映射结构未知");
-  const edits = [], seen = new Set();
-  let branch = functions[0].body.body[0].argument;
-  while (branch.type === "ConditionalExpression") {
-    const name = literal(branch.test.right);
-    if (["narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"].includes(name)) {
-      const classes = literal(branch.consequent);
-      if (typeof classes !== "string" || !/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/.test(classes)) throw new Error(`对话框 ${name} 宽度结构未知`);
-      const replaced = classes.replace(/(?:^|\s)w-(?:\[[^\]]+\]|[\w.]+)/, ` codex-rebuild-dialog-${name}`).trim();
-      edits.push({ start: branch.consequent.start, end: branch.consequent.end, text: JSON.stringify(replaced) }); seen.add(name);
+      // 原生 CSS Module 同时设置宽高；追加作用域标记以保留高度和 Electron 限制。
+      return {
+        start: value.start,
+        end: value.end,
+        text: "`${" + source.slice(value.start, value.end) + "} " + marker + "`",
+      };
     }
-    branch = branch.alternate;
-  }
-  if (seen.size !== 7 || literal(branch) !== "w-130") throw new Error("原生默认对话框宽度结构未知");
-  edits.push({ start: branch.start, end: branch.end, text: '"codex-rebuild-dialog-default"' });
-  let patched = source;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) patched = patched.slice(0, edit.start) + edit.text + patched.slice(edit.end);
-  parse(patched, { ecmaVersion: "latest", sourceType: "module" });
-  return patched;
+    const classes = literal(value);
+    if (typeof classes !== "string" || !/(?:^|\s)w-(?:\[[^\]]+\]|[\w./-]+)/.test(classes)) {
+      throw new Error(`真实桌面对话框 ${name} 宽度结构未知`);
+    }
+    return {
+      start: value.start,
+      end: value.end,
+      text: JSON.stringify(classes.replace(/(?:^|\s)w-(?:\[[^\]]+\]|[\w./-]+)/, ` ${marker}`).trim()),
+    };
+  });
+  return applyEdits(source, edits);
 }
 
 function patchSettings(source) {
@@ -160,15 +205,20 @@ function main() {
   const directory = path.join(SRC_DIR, "win", "_asar", "webview", "assets");
   if (isRspackFrontend(directory)) {
     const settings = unique(findFrontendModules(directory, {all:["settings.appearance.visualStyle", "chatgptAccentPicker.ChatGptAccentPicker.updateError"]}), "外观模块");
-    const entries = findFrontendModules(directory, {all:["thread-content-responsive-max-width", "@max-thread-expanded/app-shell-main-content:"]});
+    const entries = findFrontendModules(directory, {
+      all: ["thread-content-responsive-max-width"],
+      any: ["@container/app-shell-main-content", "@max-thread-expanded/app-shell-main-content:"],
+    });
     if (!entries.length) throw new Error("正文响应宽度模块缺失");
-    const dialogs = unique(findFrontendModules(directory, {all:["codex-dialog"], any:['"w-[380px]"', "codex-rebuild-dialog-default"]}), "对话框模块");
+    const dialogs = findRspackDialogTarget(directory);
     let settingsPatched = patchSettings(settings.source);
     const importLine = 'import {renderReadingWidth as __renderCodexReadingWidth} from "./'+MODULE+'";';
     settingsPatched = settingsPatched.replace(importLine, "/* "+MODULE+" */");
     const settingsChunk = replaceFrontendModule(settings, settingsPatched, [importLine.replace('./'+MODULE,'../'+MODULE)]);
     const entryChunks = [...new Map(entries.map(entry=>[entry.file, entry])).values()].map(entry=>({file:entry.file, source:replaceFrontendModule(entry, entry.source, ['import "../'+MODULE+'";'])}));
     const dialogChunk = replaceFrontendModule(dialogs, patchDialogs(dialogs.source));
+    const outputFiles = [settings.file, ...entryChunks.map(entry => entry.file), dialogs.file];
+    if (new Set(outputFiles).size !== outputFiles.length) throw new Error("Rspack 阅读布局目标发生同文件多模块写入");
     if (process.argv.includes("--check")) { console.log("[ok] Rspack 阅读布局结构检查通过"); return; }
     fs.writeFileSync(settings.file, settingsChunk);
     for (const entry of entryChunks) fs.writeFileSync(entry.file, entry.source);
@@ -201,4 +251,4 @@ function main() {
   console.log("[ok] 已加入原生正文宽度设置、代码/表格宽度同步、对话框扩宽及粗体着色");
 }
 if (require.main === module) main();
-module.exports = { patchSettings, patchDialogs };
+module.exports = { patchSettings, patchDialogs, findRspackDialogTarget };

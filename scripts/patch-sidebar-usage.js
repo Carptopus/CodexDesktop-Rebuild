@@ -218,25 +218,37 @@ function patchRail(source, footerName) {
   const avatar = unique(avatars, "导航栏紧凑头像调用");
   const host = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
     node.start < avatar.start && node.end > avatar.end), "导航栏头像宿主");
-  const menus = nodes(host, node => node.type === "CallExpression" &&
+  const legacyMenus = nodes(host, node => node.type === "CallExpression" &&
     node.arguments[1]?.type === "ObjectExpression" &&
     ["currentAccount", "usage", "fallback", "children"].every(name => props(node.arguments[1])[name]) &&
     nodes(props(node.arguments[1]).children, child => child.type === "ObjectExpression" &&
       ["menu", "source", "usage", "actions"].every(name => props(child)[name])).length === 1);
+  // 26.1209 将导航栏独立额度入口收进通用渲染表面，只保留更新状态和 usage 两个数据槽。
+  const modernEntries = nodes(host, node => node.type === "CallExpression" &&
+    node.arguments[1]?.type === "ObjectExpression" &&
+    ["hideUpdate", "usage"].every(name => props(node.arguments[1])[name]));
   const hidden = props(avatar.arguments[1]).hideUsage;
   if (source.includes(RAIL_MARKER)) {
-    if (source.split(RAIL_MARKER).length !== 2 || literal(hidden) !== false || menus.length) {
+    const hiddenModern = modernEntries.length === 1 && literal(props(modernEntries[0].arguments[1]).usage) === null;
+    if (source.split(RAIL_MARKER).length !== 2 || literal(hidden) !== false || legacyMenus.length ||
+        modernEntries.length > 1 || (modernEntries.length === 1 && !hiddenModern)) {
       throw new Error("导航栏额度替换标记不完整");
     }
     return source;
   }
-  const menu = unique(menus, "官方独立额度入口");
-  if (hidden.type !== "Identifier") throw new Error("导航栏额度隐藏条件未知");
-  return applyEdits(source, [
+  const legacy = legacyMenus.length === 1 && modernEntries.length === 0;
+  const modern = legacyMenus.length === 0 && modernEntries.length === 1;
+  if (!legacy && !modern) {
+    throw new Error(`官方独立额度入口 数量异常（旧版 ${legacyMenus.length}，新版 ${modernEntries.length}）`);
+  }
+  const modernUsage = modern ? props(modernEntries[0].arguments[1]).usage : null;
+  const edits = [
     { start: host.start, end: host.start, text: `${RAIL_MARKER}\n` },
     { start: hidden.start, end: hidden.end, text: "false" },
-    { start: menu.start, end: menu.end, text: "null" },
-  ]);
+  ];
+  if (legacy) edits.push({ start: legacyMenus[0].start, end: legacyMenus[0].end, text: "null" });
+  else edits.push({ start: modernUsage.start, end: modernUsage.end, text: "null" });
+  return applyEdits(source, edits);
 }
 
 function patchSource(source, { relatedSources = [], rspack } = {}) {
@@ -313,4 +325,5 @@ function main() {
   if (!count) throw new Error("缺少侧栏额度目标资源");
 }
 if (require.main === module) main();
-module.exports = { MODULE, MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget, findRspackSidebarTarget, isSidebarSignature, patchSource };
+module.exports = { MODULE, MARKER, RAIL_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
+  findRspackSidebarTarget, isSidebarSignature, patchRail, patchSource };

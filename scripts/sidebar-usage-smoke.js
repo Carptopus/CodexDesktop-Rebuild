@@ -6,9 +6,12 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
 const { parse } = require("acorn");
-const { nodes, unique } = require("./patch-ast-util");
-const { MODULE, MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget, findRspackSidebarTarget, isSidebarSignature, patchSource } = require("./patch-sidebar-usage");
+const { key, literal, nodes, unique } = require("./patch-ast-util");
+const { MODULE, MARKER, RAIL_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget, findRspackSidebarTarget, isSidebarSignature, patchSource } = require("./patch-sidebar-usage");
 const { isRspackFrontend } = require("./rspack-util");
+const props = node => Object.fromEntries((node?.properties ?? [])
+  .filter(property => property.type === "Property" && !property.computed)
+  .map(property => [key(property.key), property.value]));
 
 const fixture = `let usageAtom;
 async function fetchUsage(){return http("/wham/usage")}
@@ -99,14 +102,22 @@ async function main() {
   assert.ok(["patched", "already-patched"].includes(result.status), result.reason);
   assert.equal(patchSource(result.source).source, result.source, "重复应用必须幂等");
   const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
-  if (source.includes("AmbientUsageRailMenu")) {
-    assert.ok(result.source.includes("/* CodexRebuildSidebarUsageRail */"));
+  if (result.source.includes(RAIL_MARKER)) {
     const footer = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
       result.source.slice(node.start, node.end).includes("codex.profileFooter.settingsFallback")), "真实头像组件");
     const call = unique(nodes(ast, node => node.type === "CallExpression" && node.arguments[0]?.name === footer.id.name &&
-      node.arguments[1]?.properties?.some(prop => prop.key?.name === "hideUsage")), "真实导航栏头像调用");
-    const hidden = call.arguments[1].properties.find(prop => prop.key?.name === "hideUsage").value;
-    assert.equal(hidden.value, false, "官方独立额度启用后也不能隐藏头像数字");
+      props(node.arguments[1]).compact && props(node.arguments[1]).hideUsage), "真实导航栏头像调用");
+    assert.equal(literal(props(call.arguments[1]).hideUsage), false, "官方独立额度启用后也不能隐藏头像数字");
+    const host = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
+      node.start < call.start && node.end > call.end), "真实导航栏宿主");
+    assert.equal(nodes(host, node => node.type === "CallExpression" &&
+      ["currentAccount", "usage", "fallback", "children"].every(name => props(node.arguments?.[1])[name])).length,
+    0, "旧版官方独立额度入口必须移除");
+    const modern = nodes(host, node => node.type === "CallExpression" &&
+      ["hideUpdate", "usage"].every(name => props(node.arguments?.[1])[name]));
+    assert.ok(modern.length <= 1);
+    if (modern.length) assert.equal(literal(props(modern[0].arguments[1]).usage), null,
+      "新版官方独立额度渲染内容必须移除");
   }
   const outer = unique(ast.body.filter(node => node.id?.name === COMPONENT), "账号门槛组件");
   const account = unique(ast.body.filter(node => node.id?.name === ACCOUNT_COMPONENT), "额度组件");
@@ -164,7 +175,9 @@ async function main() {
   const nativeButton = unique(nodes(host, node => node.type === "CallExpression" &&
     node.arguments[1]?.type === "ObjectExpression" && ["compact", "uniform", "children"].every(name =>
       node.arguments[1].properties.some(property => property.key?.name === name))), "原生账户菜单按钮");
-  const buttonProps = Object.fromEntries(nativeButton.arguments[1].properties.map(property => [property.key.name ?? property.key.value, property.value]));
+  const buttonProps = Object.fromEntries(nativeButton.arguments[1].properties
+    .filter(property => property.type === "Property")
+    .map(property => [property.key.name ?? property.key.value, property.value]));
   const iconAlias = buttonProps.children.elements[1].name;
   const iconForward = unique(nodes(host, node => node.type === "AssignmentExpression" &&
     node.left?.name === iconAlias && node.right.type === "ConditionalExpression" &&
@@ -290,8 +303,29 @@ async function main() {
     assert.equal(railContext.Rail().trailing, null);
     railContext.enabled = false;
     assert.equal(value(railContext.Rail().leading), "81");
-    const drift = patchSource(fixture + rail.replace("hideUsage:enabled", "hideUsage:true"));
+    const drift = patchSource(fixture + rail.replace("currentAccount:account,", ""));
     assert.equal(drift.status, "unexpected-shape");
+    const modernRail = `function ModernRail(){const profile=jsx(Profile,{compact:true,hideUsage:visible||null!=entry});const update=jsx(Update,{hideUpdate:false});const usage=entry;return jsx(Layout,{leading:profile,trailing:jsx(UsageSurface,{hideUpdate:false,usage:usage,variant:"rail"})})}`;
+    const modernPatched = patchSource(fixture + modernRail);
+    assert.equal(modernPatched.status, "patched", modernPatched.reason);
+    assert.equal(patchSource(modernPatched.source).source, modernPatched.source);
+    const modernAst = parse(modernPatched.source, { ecmaVersion: "latest", sourceType: "module" });
+    const modernFunction = modernAst.body.find(node => node.id?.name === "ModernRail");
+    const modernContext = vm.createContext({
+      visible: true, entry: {},
+      Profile: input => render(input.compact, input.hideUsage),
+      Layout: input => input, Update: input => input, UsageSurface: input => input,
+      jsx: (component, input) => component(input),
+    });
+    vm.runInContext(modernPatched.source.slice(modernFunction.start, modernFunction.end), modernContext);
+    const modernLayout = modernContext.ModernRail();
+    assert.equal(value(modernLayout.leading), "81");
+    assert.equal(modernLayout.trailing.usage, null, "新版独立额度渲染内容不能挂载");
+    assert.equal(modernLayout.trailing.hideUpdate, false, "新版更新状态必须保留");
+    assert.equal(modernLayout.trailing.variant, "rail", "新版额外 props 必须保留");
+    const modernDrift = patchSource(fixture + modernRail.replaceAll("hideUpdate:false", "hidden:false"));
+    assert.equal(modernDrift.status, "unexpected-shape");
+    assert.equal(modernDrift.source, fixture + modernRail.replaceAll("hideUpdate:false", "hidden:false"));
     const invalid = fixture.replace('"/wham/usage"', '"/changed/usage"');
     assert.equal(patchSource(invalid).status, "unexpected-shape");
     assert.equal(patchSource(invalid).source, invalid);

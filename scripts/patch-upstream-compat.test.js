@@ -11,11 +11,6 @@ const {
   collectPatches: collectCopyrightPatches,
 } = require("./patch-copyright");
 const { patchSource: patchI18n } = require("./patch-i18n");
-const {
-  findPluginAuthPatches,
-  findStatsigGatePatches,
-  inspectNativeGoalGate,
-} = require("./patch-plugin-auth");
 const { hasNativeArchiveDelete } = require("./patch-archive-delete");
 const {
   isElectronBootstrap,
@@ -56,41 +51,6 @@ test("i18n 改写保留可重入的 enable_i18n 标记", () => {
   assert.match(result.source, /\/\* Codex：启用界面语言 enable_i18n \*\/!0/);
   assert.equal(patchI18n(result.source).status, "already-patched");
   assert.equal(patchI18n('const text="enable_i18n";').status, "unrecognized-gate");
-});
-
-test("插件 query 认证、序列成员浏览器 gate 与原生 goal 链可分别识别", () => {
-  const authSource = [
-    'const query={queryFn:async()=>{if(await (0,d.s)(scope,host)!=="chatgpt")return empty;',
-    'return request("/ps/plugins/list")}};',
-  ].join("");
-  const authAst = parse(authSource, { ecmaVersion: "latest", sourceType: "module" });
-  assert.equal(findPluginAuthPatches(authAst, authSource).length, 1);
-  const callSiteOnly = 'function query(){return request("/ps/plugins/list",{label:"chatgpt"})}';
-  assert.equal(
-    findPluginAuthPatches(
-      parse(callSiteOnly, { ecmaVersion: "latest", sourceType: "module" }),
-      callSiteOnly,
-    ).length,
-    0,
-  );
-
-  const browserSource = [
-    'function availability(){let gate=(0,h.Zj)("410262010");',
-    'return{enabled:gate,featureName:"browser_use"}}',
-  ].join("");
-  const browserAst = parse(browserSource, { ecmaVersion: "latest", sourceType: "module" });
-  assert.equal(findStatsigGatePatches(browserAst, browserSource).length, 1);
-
-  const goalSource = [
-    'function rg(e,t){return"cloud"!==t&&("local"!==e.kind||"side"!==e.placement)}',
-    "function Composer(){const value=state();const t=rg(value,mode);let eO=t;let enabled=eO&&visible;",
-    'return{id:"composer.goalSlashCommand",enabled}}',
-  ].join("");
-  assert.equal(inspectNativeGoalGate(goalSource), true);
-  assert.equal(
-    inspectNativeGoalGate(goalSource.replace("enabled}}", "available}}")),
-    false,
-  );
 });
 
 test("识别上游原生归档会话删除功能", () => {

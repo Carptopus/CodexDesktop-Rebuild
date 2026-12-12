@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { MARKER, getProviderMetadata, patchSource } = require("./patch-provider-quota");
-const { patchRspackComposer, patchRspackQuotaCaller } = require("./patch-provider-quota");
+const { patchRspack, patchRspackComposer, patchRspackQuotaCaller } = require("./patch-provider-quota");
 
 test("Rspack 按实际 Provider 隔离两项额度原因，保留其他禁发原因与 Hook", () => {
   const source = 'function Composer(){let scope=useScope(),conversation=thread(),host=hostId(),saved=(0,read.thread)(deps.host,conversation),context;'
@@ -111,6 +111,135 @@ test("26.1120 在资格选择器消费端按同一 Provider 语义隔离额度�
   assert.throws(() => patchRspackQuotaCaller(
     source.replace("other,otherBlocked,quota", "other,otherBlocked"), options),
   /submit reasons array/);
+});
+
+test("26.1209 为资格选择器消费端按模块工厂注入唯一 Provider 依赖", () => {
+  const source = [
+    "function Caller(){",
+    'let thread="thread-a",host=(0,a.L7)((0,i.WT)(u.qX,thread)),controller=useController(),',
+    "quota=(0,a.L7)((0,i.WT)(P.o,host)),other=external&&\"caller-disabled\",otherBlocked=blocked&&\"provider-blocked\",joined;",
+    "let{configData:config}=(0,read.config)({conversationId:thread,hostId:host});",
+    "save(config.isConfigDataPending,config.resolvedConfig,controller.value.kind);",
+    "cache()?(joined=[other,otherBlocked,quota].filter(Boolean)):joined=cached;",
+    'let result=joined.join(",");return{submitDisabledReasons:result}}',
+  ].join("");
+  const options = { providerModule: "RZsu", providerExport: "jR",
+    selectorModule: "a6kU", selectorExport: "o", requireName: "n",
+    imports: [{ local: "u", id: "threads" }, { local: "P", id: "a6kU" },
+      { local: "i", id: "RqCy" }, { local: "a", id: "PGrW" }] };
+  const patched = patchRspackQuotaCaller(source, options);
+  assert.equal((patched.match(/n\("RZsu"\)/g) ?? []).length, 1);
+  assert.match(patched, /var __codexQuotaProviderModule=n\("RZsu"\)/);
+  assert.match(patched,
+    /\(0,a\.L7\)\(\(0,i\.WT\)\(__codexQuotaProviderModule\.jR,thread\)\)/);
+  assert.equal(patchRspackQuotaCaller(patched, {
+    ...options,
+    imports: [...options.imports, { local: "__codexQuotaProviderModule", id: "RZsu" }],
+  }), patched);
+
+  const vm = require("node:vm");
+  let state = {}, atomCalls = 0, valueReads = 0;
+  const hostAtom = {}, selector = {}, providerAtom = {}, quota = "reserve-limit,usage-limit";
+  const wt = (atom, key) => {
+    atomCalls++;
+    if (atom === hostAtom) {
+      assert.equal(key, "thread-a");
+      return { kind: "host", key };
+    }
+    if (atom === providerAtom) {
+      assert.equal(key, "thread-a");
+      return { kind: "provider", key };
+    }
+    if (atom === selector) {
+      assert.equal(key, "local");
+      return { kind: "quota", key };
+    }
+    throw new Error("unknown atom");
+  };
+  const l7 = atom => {
+    valueReads++;
+    assert.equal(typeof atom, "object", "WT 必须返回 atom，随后由 L7 读取实际值");
+    if (atom.kind === "host") return state.host ?? "local";
+    if (atom.kind === "provider") return state.threadProvider ?? null;
+    if (atom.kind === "quota") return quota;
+    throw new Error("unknown atom value");
+  };
+  const read = { config: () => ({ configData: {
+    isConfigDataPending: state.pending ?? false,
+    resolvedConfig: {
+      model_provider: state.provider ?? "crs",
+      model_providers: {
+        crs: { base_url: state.baseUrl ?? "http://127.0.0.1:8732", requires_openai_auth: true },
+      },
+    },
+  } }) };
+  const context = vm.createContext({
+    URL, external: true, blocked: true, cached: [], save() {}, u: { qX: hostAtom },
+    P: { o: selector }, a: { L7: l7 }, i: { WT: wt }, read, cache: () => true,
+    n: id => {
+      assert.equal(id, "RZsu");
+      return { jR: providerAtom };
+    },
+    useController: () => ({ value: state.controller ?? { kind: "local" } }),
+  });
+  vm.runInContext(patched, context);
+  for (const [scenario, expected] of [
+    [{}, "caller-disabled,provider-blocked"],
+    [{ controller: { kind: "new" } }, "caller-disabled,provider-blocked"],
+    [{ baseUrl: "https://chatgpt.com/backend-api/codex" },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ pending: true }, "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ threadProvider: "openai" },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ provider: "openai" }, "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ controller: { kind: "cloud" } },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+    [{ controller: { kind: "new", cloudThreadPrototype: true } },
+      "caller-disabled,provider-blocked,reserve-limit,usage-limit"],
+  ]) {
+    state = scenario;
+    atomCalls = 0;
+    valueReads = 0;
+    assert.equal(context.Caller().submitDisabledReasons, expected);
+    assert.equal(atomCalls, 3, "主机、Provider 与资格选择器 atom 必须无条件构造");
+    assert.equal(valueReads, 3, "主机、Provider 与资格选择器 atom 必须无条件读取");
+  }
+});
+
+test("26.1209 真实模块结构重复应用只走精确的资格选择器消费者", () => {
+  const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-quota-rspack-"));
+  const file = path.join(root, "fixture.js");
+  const caller = [
+    "function Caller(){",
+    'let thread="thread-a",host=(0,a.L7)((0,i.WT)(u.qX,thread)),controller=useController(),',
+    "quota=(0,a.L7)((0,i.WT)(N.o,host)),other=external&&\"caller-disabled\",",
+    'providerBlocked=blocked&&"provider-blocked",joined;',
+    "let{configData:config}=(0,read.config)({conversationId:thread,hostId:host});",
+    "save(config.isConfigDataPending,config.resolvedConfig,controller.value.kind);",
+    "cache()?(joined=[other,providerBlocked,quota].filter(Boolean)):joined=cached;",
+    'let result=joined.join(",");return{submitDisabledReasons:result}}',
+  ].join("");
+  fs.writeFileSync(file, [
+    "export const __webpack_modules__={",
+    '"RZsu":function(e,t,n){var r=n(1)(({summary:e})=>e.modelProvider||null);n.d(t,{jR:()=>r})},',
+    '"a6kU":function(e,t,n){var o=n(2)((e,{get:t})=>[t(c.F9,e)&&"reserve-limit",',
+    '"local"===e&&t(d)&&"usage-limit"].filter(Boolean).join(","));n.d(t,{o:()=>o})},',
+    `"Tqg2":function(e,t,n){var u=n("u"),N=n("a6kU"),a=n("a"),i=n("i"),read=n("read");`,
+    `${caller}}};`,
+  ].join(""), "utf8");
+  try {
+    patchRspack(root, false);
+    const first = fs.readFileSync(file, "utf8");
+    assert.equal((first.match(/var __codexQuotaProviderModule=n\("RZsu"\)/g) ?? []).length, 1);
+    assert.equal((first.match(/\/\* Codex custom provider quota patch \*\//g) ?? []).length, 1);
+    assert.match(first,
+      /\(0,a\.L7\)\(\(0,i\.WT\)\(__codexQuotaProviderModule\.jR,thread\)\)/);
+    patchRspack(root, false);
+    assert.equal(fs.readFileSync(file, "utf8"), first);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 function fixture() {
@@ -261,97 +390,4 @@ test("实际生成的发送门槛只忽略明确第三方端点的官方额度",
   assert.equal(context.Composer({}).submitDisabled, true, "已保存会话 Provider 优先于当前配置");
   state = { providers: { custom: { base_url: "https://proxy.example/v1" } }, scope: { kind: "cloud" } };
   assert.equal(context.Composer({}).submitDisabled, true, "云会话不能绕过官方额度");
-});
-
-test("真实 ASAR 的 Composer 参数作用域内执行额度补丁", { skip: !process.env.CODEX_REBUILD_QUOTA_ASAR }, () => {
-  const asar = require("@electron/asar"), vm = require("node:vm");
-  const { parse } = require("acorn"), { walk } = require("./patch-ast-util");
-  const file = process.env.CODEX_REBUILD_QUOTA_ASAR;
-  const candidates = asar.listPackage(file).filter(name => /codex-composer-adapter-.*\.js$/.test(name))
-    .map(name => asar.extractFile(file, name.slice(1)).toString())
-    .filter(source => source.includes("isConfigDataPending"));
-  assert.equal(candidates.length, 1);
-  const options = { resolveModule: name => asar.extractFile(file,
-    `webview\\assets\\${name.replace("./", "")}`).toString() };
-  const result = patchSource(candidates[0], options);
-  assert.notEqual(result.status, "error", result.reason);
-  assert.equal(patchSource(result.code, options).status, "already");
-  const ast = parse(result.code, { ecmaVersion: "latest", sourceType: "module" });
-  const composer = ast.body.find(node => node.type === "FunctionDeclaration" &&
-    node.body.body.some(statement => statement.declarations?.[0]?.id.name === "__codexQuotaThreadProvider"));
-  assert.ok(composer);
-  const guard = composer.body.body.find(node => node.declarations?.[0]?.id.name === "__codexQuotaThreadProvider");
-  const lookup = guard.declarations[0].init;
-  assert.equal(lookup.type, "SequenceExpression");
-  const read = lookup.expressions.at(-1);
-  let config, scope;
-  walk(guard, node => {
-    if (node.type === "MemberExpression" && node.property.name === "isConfigDataPending") config = node.object.name;
-    if (node.type === "MemberExpression" && node.property.name === "kind") scope = node.object.object.name;
-  });
-  // 保留真实参数解构，不能在全局伪造 Ie 函数后单独执行 guard 掩盖遮蔽。
-  const pattern = composer.body.body.flatMap(node => node.declarations ?? [])
-    .find(node => node.id.type === "ObjectPattern" && node.id.properties.some(prop => prop.key?.name === "composerController"))?.id;
-  assert.ok(pattern);
-  let savedProvider = null, initialized = false;
-  const atom = {}, context = vm.createContext({ URL, props: { composerController: {} },
-    __codexQuotaThreadProviderAtom: atom,
-    __codexQuotaThreadProviderInit: () => { initialized = true; },
-    [read.callee.name]: value => { assert.equal(value, atom); assert.ok(initialized); return savedProvider; },
-    [read.arguments[1].name]: "thread-a", [scope]: { value: { kind: "local" } },
-    [config]: { isConfigDataPending: false, resolvedConfig: {
-      model_provider: "custom", model_providers: { custom: { base_url: "https://proxy.example/v1" } } } } });
-  vm.runInContext(`function evaluate(){let ${result.code.slice(pattern.start, pattern.end)}=props;${result.code.slice(guard.start, guard.end)}return __codexUsesCustomProvider}`, context);
-  assert.equal(context.evaluate(), true);
-  savedProvider = "openai";
-  assert.equal(context.evaluate(), false);
-});
-
-test("26.1021 真实 adapter 的 Provider 依赖与发送门槛", { skip: !process.env.CODEX_REBUILD_1021_BUNDLE }, () => {
-  const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
-  const { parse } = require("acorn");
-  const { walk } = require("./patch-ast-util");
-  let file = process.env.CODEX_REBUILD_1021_BUNDLE;
-  if (fs.statSync(file).isDirectory()) {
-    const names = fs.readdirSync(file).filter(name => /^codex-composer-adapter-.*\.js$/.test(name) &&
-      fs.readFileSync(path.join(file, name), "utf8").includes("isConfigDataPending"));
-    assert.equal(names.length, 1); file = path.join(file, names[0]);
-  }
-  const source = fs.readFileSync(file, "utf8");
-  const options = { resolveModule: name => fs.readFileSync(path.join(path.dirname(file), name), "utf8") };
-  const result = patchSource(source, options);
-  assert.equal(result.status, "patched", result.reason);
-  assert.equal(patchSource(result.code, options).status, "already");
-  assert.equal(patchSource(source).status, "error", "缺少真实依赖时不能推测 Provider atom");
-  const ast = parse(result.code, { ecmaVersion: "latest", sourceType: "module" });
-  const composer = ast.body.find(node => node.type === "FunctionDeclaration" &&
-    result.code.slice(node.start, node.end).includes("const __codexQuotaThreadProvider="));
-  const guardIndex = composer.body.body.findIndex(node => node.type === "VariableDeclaration" &&
-    node.declarations[0].id.name === "__codexQuotaThreadProvider");
-  const guard = composer.body.body[guardIndex], disabled = composer.body.body[guardIndex + 1].declarations[0];
-  const names = new Set();
-  walk(disabled.init, node => { if (node.type === "Identifier") names.add(node.name); });
-  const context = vm.createContext(Object.fromEntries([...names].map(name => [name, false])));
-  let state;
-  Object.assign(context, { URL, H: "thread-a", __codexQuotaThreadProviderAtom: {}, __codexQuotaThreadProviderInit: () => {},
-    A: () => state.savedProvider, R: { value: { kind: "local" } },
-    Fr: { isConfigDataPending: false, resolvedConfig: { model_provider: "custom", model_providers: {} } },
-    Pn: true, Ur: true });
-  vm.runInContext(`function evaluate(){${result.code.slice(guard.start, guard.end)}return ${result.code.slice(disabled.init.start, disabled.init.end)}}`, context);
-  for (const endpoint of ["https://proxy.example/v1", "http://localhost:8000/v1", "https://chatgpt.com", undefined]) {
-    state = {};
-    context.Fr.resolvedConfig.model_providers.custom = { base_url: endpoint, requires_openai_auth: true };
-    assert.equal(context.evaluate(), endpoint == null || endpoint === "https://chatgpt.com", String(endpoint));
-  }
-  context.Fr.resolvedConfig.model_providers.custom = { base_url: "https://proxy.example/v1" };
-  state.savedProvider = "openai";
-  assert.equal(context.evaluate(), true, "会话已保存 Provider 优先于当前配置");
-  state.savedProvider = null;
-  context.Fr.isConfigDataPending = true;
-  assert.equal(context.evaluate(), true);
-  context.Fr.isConfigDataPending = false;
-  context.R.value = { kind: "new", cloudThreadPrototype: true };
-  assert.equal(context.evaluate(), true);
-  context.R.value = { kind: "local" }; context.yt = true;
-  assert.equal(context.evaluate(), true, "外部 submitDisabled 不被绕过");
 });

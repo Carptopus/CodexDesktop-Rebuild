@@ -39,6 +39,7 @@ test("Rspack 三段通知保留前置 hook，并让所有 global 非 starting �
     "rE=t=>invalidator(e.queryClient,{queryKey:t},{cancelRefetch:!1}),",
     'rA=n=>invalidator(e.queryClient,{queryKey:nu.qw,predicate:({queryKey:e})=>e[1]===`installed-inventory`||n&&e[1]===`installed`},{cancelRefetch:!1}),',
     "rT=debounce(()=>{let e=rI;rI=!1,n2()&&rA(e)},5e3),rv=new Set,nL,nU;",
+    "function dispose(){rT.cancel()}",
     "return n=>{switch(n.method){case`mcpServer/startupStatus/updated`:nH()&&hook(n.params),",
     "`ready`===n.params.status&&null!=n.params.threadId?(rI=rI||plugin(n.params.name),",
     "null==nU&&(nU=setTimeout(()=>{nU=void 0,n2()&&(rT(),rE([...nd.ey,t,`mention-discovery`]))},0))):",
@@ -224,65 +225,143 @@ test("无关 Bundle 不适用", () => {
   assert.equal(result.source, source);
 });
 
-test("26.1021 真实通知函数保留 inventory 并合并轻量目录刷新", { skip: !process.env.CODEX_REBUILD_1021_BUNDLE }, () => {
-  const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
+test("26.1209 真实 JWXt 通知函数保留认证 hook、inventory 防抖和 thread 刷新", {
+  skip: !process.env.CODEX_REBUILD_1209_BUNDLE,
+}, () => {
+  const fs = require("node:fs"), path = require("node:path");
   const { parse } = require("acorn");
   const { walk, literal } = require("./patch-ast-util");
-  let file = process.env.CODEX_REBUILD_1021_BUNDLE;
+  const { rspackModules } = require("./rspack-util");
+  let file = process.env.CODEX_REBUILD_1209_BUNDLE;
   if (fs.statSync(file).isDirectory()) {
-    const names = fs.readdirSync(file).filter(name => /^initialize-app-host-services-.*\.js$/.test(name) &&
-      fs.readFileSync(path.join(file, name), "utf8").includes("toolsAndAuthOnly"));
-    assert.equal(names.length, 1); file = path.join(file, names[0]);
+    const names = fs.readdirSync(file).filter(name => name.endsWith(".js") &&
+      fs.readFileSync(path.join(file, name), "utf8").includes("mcpServer/startupStatus/updated"));
+    assert.equal(names.length, 1);
+    file = path.join(file, names[0]);
   }
-  const source = fs.readFileSync(file, "utf8"), result = patchSource(source);
+
+  const chunk = fs.readFileSync(file, "utf8");
+  const module = rspackModules(chunk).find(item => item.id === "JWXt");
+  assert.ok(module, "真实 26.1209 JWXt 模块应存在");
+  const result = patchRspackSource(module.source);
   assert.equal(result.status, "patched", result.reason);
-  assert.equal(patchSource(result.source).status, "already-patched");
+  assert.equal(patchRspackSource(result.source).status, "already-patched");
+  assert.match(result.source, /nV\(\)&&rR\?\.\(n\.params,r\)/);
+  assert.match(result.source, /rx\.cancel\(\)/);
+
   const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
-  const branches = [], arrows = [], helpers = [];
+  const branches = [], arrows = [];
   walk(ast, node => {
     if (node.type === "SwitchCase" && literal(node.test) === "mcpServer/startupStatus/updated" &&
         result.source.slice(node.start, node.end).includes(MARKER)) branches.push(node);
     if (node.type === "ArrowFunctionExpression") arrows.push(node);
-    if (node.type === "VariableDeclarator" && node.id.name === "O" &&
-        result.source.slice(node.start, node.end).includes("installed-inventory")) helpers.push(node);
   });
-  assert.equal(branches.length, 1); assert.equal(helpers.length, 1);
+  assert.equal(branches.length, 1);
   const branch = branches[0];
   const listener = arrows.filter(node => node.start < branch.start && node.end > branch.end)
     .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
-  const calls = [], timers = [];
-  const context = vm.createContext({
-    e: { queryClient: { invalidateQueries: filters => calls.push({ kind: "invalidate", filters }) } },
-    t: "local", r: () => true, lh: ["mcp"], Xh: ["plugins"], ea: name => name === "plugin-a",
-    eg: (client, filters, options) => calls.push({ kind: "refresh", filters, options }),
-    setTimeout: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
-  });
-  vm.runInContext(`let i=true,E,D=false,T=new Set,w,__codexMcpThreadReadyPending=false;let ${result.source.slice(helpers[0].start, helpers[0].end)};globalThis.listener=${result.source.slice(listener.start, listener.end)}`, context);
-  const notify = (threadId, status = "ready") => context.listener({ method: "mcpServer/startupStatus/updated", params: { threadId, status, name: "plugin-a" } });
-  notify(null); notify(null);
-  assert.deepEqual(timers.map(timer => timer.delay), [REFRESH_DELAY_MS]);
-  assert.equal(calls.filter(call => call.filters.queryKey?.[0] === "plugins").length, 2);
-  timers.shift().callback();
-  assert.equal(calls.filter(call => call.filters.queryKey?.[0] === "plugins").length, 2,
-    "global 通知不应在延迟回调再次刷新 inventory");
-  assert.equal(calls.filter(call => call.filters.queryKey?.at(-1) === "toolsAndAuthOnly").length, 1);
-  assert.equal(calls.filter(call => call.filters.queryKey?.at(-1) === "mention-discovery").length, 1);
-  const full = calls.find(call => call.filters.refetchType === "none");
-  assert.ok(full); assert.equal(full.filters.predicate({ queryKey: ["mcp", "local", "full"] }), true);
-  assert.equal(full.filters.predicate({ queryKey: ["mcp", "local", "thread", "thread-a", "full"] }), false);
-  calls.length = 0;
-  notify("thread-a"); notify("thread-b");
-  assert.deepEqual(timers.map(timer => timer.delay).sort((a, b) => a - b), [0, REFRESH_DELAY_MS]);
-  for (const timer of timers.splice(0)) timer.callback();
-  const inventory = calls.find(call => call.filters.queryKey?.[0] === "plugins");
-  assert.ok(inventory); assert.equal(inventory.filters.predicate({ queryKey: ["plugins", "installed", "local"] }), true);
-  const thread = calls.find(call => call.kind === "invalidate" && call.filters.queryKey?.includes("thread"));
-  assert.ok(thread); assert.equal(thread.filters.predicate({ queryKey: ["mcp", "local", "thread", "thread-a", "full"] }), true);
-  assert.equal(thread.filters.predicate({ queryKey: ["mcp", "local", "thread", "other", "full"] }), false);
-  calls.length = 0; notify(null, "starting"); assert.equal(timers.length, 0); assert.deepEqual(calls, []);
-  notify(null); vm.runInContext("i=false", context); calls.length = 0;
-  for (const timer of timers.splice(0)) timer.callback();
-  assert.deepEqual(calls, [], "已释放 handler 不继续刷新目录");
-  assert.equal(patchSource(source.replace("`installed-inventory`", "`unexpected-inventory`")).status,
-    "unexpected-shape", "inventory helper 漂移不能绕过校验");
+  assert.ok(listener);
+
+  function harness() {
+    const timers = [], refreshes = [], inventory = [], hooks = [], threadInvalidations = [], fullInvalidations = [];
+    let inventoryPrerequisiteCalls = 0;
+    const e = {
+      queryClient: {
+        invalidateQueries(filters) {
+          if (filters.queryKey.includes("thread")) threadInvalidations.push(filters);
+          if (filters.refetchType === "none") fullInvalidations.push(filters);
+        },
+      },
+    };
+    const factory = Function(
+      "n$", "nV", "rR", "v", "nQ", "n_", "t6", "t", "rD", "rx", "rk", "e", "rO", "tF", "nK", "rN",
+      "setTimeout",
+      "__codexMcpThreadReadyPending",
+      `return (${result.source.slice(listener.start, listener.end)})`,
+    );
+    const receive = factory(
+      true,
+      () => true,
+      params => hooks.push(params),
+      { fI: name => name },
+      () => true,
+      {
+        hE: () => {
+          inventoryPrerequisiteCalls++;
+          return true;
+        },
+      },
+      { ey: ["mcp"] },
+      "local",
+      name => inventory.push(name),
+      () => {},
+      queryKey => refreshes.push(queryKey),
+      e,
+      new Set(),
+      null,
+      null,
+      false,
+      (callback, delay) => {
+        const timer = { callback, delay };
+        timers.push(timer);
+        return timer;
+      },
+      false,
+    );
+    return {
+      timers, refreshes, inventory, hooks, threadInvalidations, fullInvalidations,
+      receive,
+      inventoryPrerequisiteCount: () => inventoryPrerequisiteCalls,
+      notify: (threadId, status = "ready") => receive({
+        method: "mcpServer/startupStatus/updated",
+        params: { name: "plugin-a", status, threadId },
+      }),
+      timersAt: delay => timers.filter(timer => timer.delay === delay),
+    };
+  }
+
+  const failed = harness();
+  failed.notify(null, "failed");
+  failed.notify(null, "cancelled");
+  assert.equal(failed.hooks.length, 2, "失败和取消通知仍执行认证前置 hook");
+  assert.equal(failed.timersAt(REFRESH_DELAY_MS).length, 1);
+  assert.deepEqual(failed.inventory, []);
+  failed.timersAt(REFRESH_DELAY_MS)[0].callback();
+  assert.equal(failed.refreshes.filter(key => key.at(-1) === "toolsAndAuthOnly").length, 1);
+  assert.equal(failed.refreshes.filter(key => key.at(-1) === "mention-discovery").length, 1);
+  assert.equal(failed.fullInvalidations.length, 1);
+  assert.equal(failed.inventoryPrerequisiteCount(), 0,
+    "没有 thread-ready 通知时不能触发 inventory 防抖前置逻辑");
+
+  const global = harness();
+  global.notify(null);
+  global.notify(null);
+  assert.deepEqual(global.inventory, ["plugin-a", "plugin-a"]);
+  assert.equal(global.timersAt(REFRESH_DELAY_MS).length, 1);
+  global.timersAt(REFRESH_DELAY_MS)[0].callback();
+  assert.equal(global.refreshes.filter(key => key.at(-1) === "toolsAndAuthOnly").length, 1);
+  assert.equal(global.refreshes.filter(key => key.at(-1) === "mention-discovery").length, 1);
+  assert.equal(global.fullInvalidations.length, 1);
+  assert.equal(global.fullInvalidations[0].predicate({ queryKey: ["mcp", "local", "full"] }), true);
+  assert.equal(global.fullInvalidations[0].predicate({
+    queryKey: ["mcp", "local", "thread", "thread-a", "full"],
+  }), false);
+
+  const thread = harness();
+  thread.notify("thread-a");
+  thread.notify("thread-b");
+  assert.equal(thread.timersAt(REFRESH_DELAY_MS).length, 1);
+  thread.timersAt(REFRESH_DELAY_MS)[0].callback();
+  assert.equal(thread.inventoryPrerequisiteCount(), 1, "thread-ready 必须保留 inventory 防抖前置逻辑");
+  for (const timer of thread.timersAt(0)) timer.callback();
+  assert.equal(thread.threadInvalidations.length, 1);
+  assert.equal(thread.threadInvalidations[0].predicate({
+    queryKey: ["mcp", "local", "thread", "thread-a", "full"],
+  }), true);
+  assert.equal(thread.threadInvalidations[0].predicate({
+    queryKey: ["mcp", "local", "thread", "thread-b", "full"],
+  }), true);
+  assert.equal(thread.threadInvalidations[0].predicate({
+    queryKey: ["mcp", "local", "thread", "thread-c", "full"],
+  }), false);
 });

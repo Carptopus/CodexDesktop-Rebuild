@@ -17,6 +17,59 @@ function walk(node, visit, parent, ancestors = []) {
 }
 function literal(node) { return node?.type === "Literal" ? node.value : node?.type === "TemplateLiteral" && !node.expressions.length ? node.quasis[0].value.cooked : undefined; }
 function astOf(source, moduleMode) { return parse(source, { ecmaVersion: "latest", sourceType: moduleMode ? "module" : "script", allowHashBang: true }); }
+function usesProcessEnv(call) {
+  const env = call.arguments[0]?.properties?.find(prop =>
+    prop.type === "Property" && (prop.key.name ?? prop.key.value) === "env")?.value;
+  return env?.type === "MemberExpression" && env.object.name === "process" && env.property.name === "env";
+}
+function importedUserDataResolver(build, owner, scope, call) {
+  const member = call.callee.type === "SequenceExpression" ? call.callee.expressions.at(-1) : call.callee;
+  if (member?.type !== "MemberExpression" || member.object.type !== "Identifier" || member.computed ||
+      owner?.params[2]?.type !== "Identifier") return false;
+  const imports = scope.body.flatMap(statement => statement.type === "VariableDeclaration" ? statement.declarations : [])
+    .filter(node => node.id.name === member.object.name && node.init?.type === "CallExpression" &&
+      node.init.callee.name === owner.params[2].name && node.init.arguments.length === 1);
+  if (imports.length !== 1) return false;
+  const moduleId = literal(imports[0].init.arguments[0]);
+  if (typeof moduleId !== "number" && typeof moduleId !== "string") return false;
+  const matches = [];
+  // 26.1209 把目录解析器移到共享模块；沿真实 require ID 和导出名核对，
+  // 仍在运行时以 app.getPath 校验实际目录，不执行官方模块或创建真实数据。
+  for (const name of fs.readdirSync(build).filter(name => /\.(?:js|cjs|mjs)$/.test(name))) {
+    const source = fs.readFileSync(path.join(build, name), "utf8");
+    if (!source.includes(String(moduleId)) || !source.includes("CODEX_ELECTRON_USER_DATA_PATH")) continue;
+    walk(astOf(source, false), (node, parent, ancestors) => {
+      if (node.type !== "Property" || String(node.key.name ?? literal(node.key)) !== String(moduleId) ||
+          node.value.type !== "FunctionExpression" || !ancestors.some(ancestor =>
+            ancestor.type === "AssignmentExpression" && ancestor.left.type === "MemberExpression" &&
+            ancestor.left.object.name === "exports" && ancestor.left.property.name === "modules")) return;
+      const factory = node.value;
+      walk(factory.body, candidate => {
+        if (candidate.type !== "CallExpression" || candidate.callee.type !== "MemberExpression" ||
+            candidate.callee.object.name !== factory.params[2]?.name || candidate.callee.property.name !== "d" ||
+            candidate.arguments[0]?.name !== factory.params[1]?.name) return;
+        // 当前官方 .d(exports, {}, { F: function(...) { ... } }) 的直接函数导出。
+        for (const table of candidate.arguments.slice(1)) {
+          for (const entry of table.type === "ObjectExpression" ? table.properties : []) {
+            if ((entry.key.name ?? literal(entry.key)) !== member.property.name ||
+                !["FunctionExpression", "ArrowFunctionExpression"].includes(entry.value.type)) continue;
+            const resolver = entry.value;
+            const env = resolver.params[0]?.properties?.find(prop =>
+              (prop.key.name ?? literal(prop.key)) === "env")?.value;
+            let readsOverride = false;
+            walk(resolver.body, inner => {
+              if (inner.type === "MemberExpression" && inner.object.name === env?.name &&
+                  inner.property.name === "CODEX_ELECTRON_USER_DATA_PATH") readsOverride = true;
+            });
+            if (env?.type === "Identifier" && readsOverride) matches.push(name);
+          }
+        }
+      });
+    });
+  }
+  if (matches.length !== 1) throw new Error(`官方 User Data 导入解析器缺失或不唯一：${moduleId}.${member.property.name}（${matches.length}）`);
+  return true;
+}
 function main() {
   if (!process.argv.includes("win")) { console.log("[skip] Windows test isolation patch not applicable"); return; }
   const directory = path.join(SRC_DIR, "win", "_asar");
@@ -56,7 +109,7 @@ function main() {
     walk(ast, (node, parent, ancestors) => {
       if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression") return;
       const owner = ancestors.findLast(parent => ["FunctionExpression", "FunctionDeclaration", "ArrowFunctionExpression"].includes(parent.type));
-      if (node.callee.property.name === "setPath" && literal(node.arguments[0]) === "userData" && node.arguments[1]?.type === "CallExpression") calls.push({ node, parent, scope: owner?.body ?? ast });
+      if (node.callee.property.name === "setPath" && literal(node.arguments[0]) === "userData" && node.arguments[1]?.type === "CallExpression") calls.push({ node, parent, owner, scope: owner?.body ?? ast });
       if (node.callee.property.name === "requestSingleInstanceLock") locks.push({ node, scope: owner?.body ?? ast });
     });
     if (calls.length !== 1 || calls[0].parent.type !== "SequenceExpression") throw new Error(`官方 User Data 初始化结构未知：${name}`);
@@ -66,12 +119,9 @@ function main() {
     if (startupLocks.length !== 1) throw new Error("官方启动单实例锁缺失或不唯一");
     const resolverCall = call.arguments[1];
     const resolver = resolverCall.callee.type === "FunctionExpression" ? resolverCall.callee : scope.body.find(node => node.type === "FunctionDeclaration" && node.id.name === resolverCall.callee.name);
-    if (!resolver || !source.slice(resolver.start, resolver.end).includes("CODEX_ELECTRON_USER_DATA_PATH")) throw new Error("官方 User Data 环境解析结构未知");
-    if (resolverCall.callee.type === "FunctionExpression") {
-      const argument = resolverCall.arguments[0];
-      const env = argument?.type === "ObjectExpression" && argument.properties.find(prop => prop.type === "Property" && (prop.key.name ?? prop.key.value) === "env")?.value;
-      if (env?.type !== "MemberExpression" || env.object.name !== "process" || env.property.name !== "env") throw new Error("官方内联 User Data 未采用进程环境");
-    }
+    const imported = !resolver && importedUserDataResolver(build, calls[0].owner, scope, resolverCall);
+    if (!imported && (!resolver || !source.slice(resolver.start, resolver.end).includes("CODEX_ELECTRON_USER_DATA_PATH"))) throw new Error("官方 User Data 环境解析结构未知");
+    if ((imported || resolverCall.callee.type === "FunctionExpression") && !usesProcessEnv(resolverCall)) throw new Error("官方 User Data 未采用进程环境");
     const hook = mode(file) ? `await import("./${isolationModule}")` : `require("./${isolationModule}")`;
     if (!source.includes(isolationModule)) add(file, { at: call.end, text: `,${hook}` });
     else if (!source.slice(call.end).startsWith(`,${hook}`)) throw new Error("隔离模块未紧邻官方 User Data 设置");

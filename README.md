@@ -42,6 +42,7 @@ pnpm run build:all
 
 - `src/<platform>/_asar` 是 ASAR 内资源的补丁目标。
 - `src/<platform>/plugins` 与 `src/<platform>/cua_node` 是 Browser / Computer Use 等外置运行时的补丁目标；直打包流程会显式覆盖这两个目录，避免重新复制上游安装包缓存时丢失补丁。
+- `patch-windows-browser-routing.js` 为 Windows 原生窗口入口补充网页任务的 Browser Use 指引，区分标签页与原生对话框操作。
 - `patch-fast-mode.js` 为 API-key / 自定义 Provider 补齐新版 `serviceTierAccess`：跳过不可用的 ChatGPT 账户权限查询，但仍由当前模型返回的 `serviceTierOptions` 决定是否显示和发送 Fast / Ultrafast 档位。
 - `patch-provider-quota.js` 按任务实际 Provider 和明确的 `base_url` 判断发送门槛，避免 ChatGPT 额度状态误阻断第三方 Provider，同时保留官方、云任务及第三方真实错误。
 - `patch-api-key-home-navigation.js` 补齐 API-key 模式的当前会话导航记录，并在官方公共首页恢复函数中复用当前位置短路；当前会话点击首页保持不变，从设置等页面点击首页则恢复最近会话，避免直达空首页。ChatGPT、无认证、其他认证方式及非首页区域保持原有条件。
@@ -55,7 +56,7 @@ pnpm run build:all
 - `patch-reading-layout.js` 在外观主题卡片中加入 50%–100%、步进 5% 的正文宽度滑杆，并同步代码块、表格和输入区宽度，扩宽适用对话框；百分比不低于官方宽度，Markdown 粗体颜色可跟随正文、强调色或使用自定义颜色。
 - `patch-rebuild-settings.js` 将正文宽度、Markdown 粗体颜色和本地强调色预设保存到 `CODEX_HOME/codex-rebuild-settings.json`，独立于程序目录与浏览器 User Data；通过限定的可信 IPC 读取和保存，不读取或迁移旧 localStorage。官方账户主题仍由官方管理。
 - `patch-test-isolation.js` 在官方设置 User Data 后、获取单实例锁前挂载 Windows 验收隔离，分别约束 `CODEX_HOME`、User Data 和 sessionData，并记录实际启动路径证据。
-- `patch-thread-file-manager-action.js` 将系统文件管理器入口提升到会话菜单顶层，复用官方工作区打开回调，保留最新工作树解析及失败提示，不覆盖默认编辑器偏好；按菜单内容识别所在 Bundle，支持新版菜单迁移。
+- 配置目录传递、模型目录过滤、会话“打开方式”和插件能力判断沿用官方实现；不强制开启浏览器、电脑操作、多窗口等账号能力，也不统一绕过内置插件的可用性筛选。
 - `patch-thread-copy-markdown.js` 修复未打开会话时 Markdown 复制可能为空的问题，仅在复制操作中加载完整历史，并在需要时复用官方快照及渲染器；不改变日常会话恢复和分页。
 - `patch-archive-delete.js` 让归档列表明确查询全部 Provider，避免切换 Provider 后旧归档被隐藏；新版上游已有原生删除链路时保持原样，旧版才补充永久删除入口。
 - `patch-updater.js` 区分更新方法与调用 Bundle，并在补丁后核对更新方法确实返回禁用状态；缺少目标或结构未知不再误报为已关闭。
@@ -63,6 +64,7 @@ pnpm run build:all
 - `check-update.js` 在平台检测失败时输出对应错误并以退出码 2 标记检测不完整，不保存部分结果；`fetch-msstore.js` 先筛选目标包，再对同一包摘要的下载地址查询执行有限重试。
 - `windows-artifacts.js` 与 `windows-maintenance.js` 记录官方来源和候选产物哈希，生成候选、验证发布门槛，并保证正式发布复用已经验收的同一 ZIP。
 - `windows-runtime-checks.js` 检查 Windows EXE / 原生模块架构及未修改组件哈希，实际加载 CUA、运行 code-mode host / rg 基础命令，并执行空白隔离桌面的启动、就绪和退出冒烟。
+- `browser-runtime-smoke.js` 检查四处同包浏览器运行时，执行真实方法验证网络策略原样传递，以及策略读取失败时停止连接；接入 Windows 成品检查。
 - `check-scripts.js`、`frontend-source-smoke.js`、`reading-layout-smoke.js` 和 `maintenance-smoke.js` 覆盖脚本语法、真实补丁资源、阅读设置及候选/发布拒绝路径。这些属于补丁结构回归，只证明补丁仍能安全命中和拒绝未知结构；首页、主题、MCP 等运行效果仍以独立 GUI 验收项为准。
 - `patch-realtime-voice-auth.js` 为 API-key 登录放行实时语音入口；实时会话仍由 app-server 使用当前 model provider 的 `base_url` 与认证创建，ChatGPT 工作区能力的认证限制保持不变。
 - 上游更新后应先执行 `pnpm run patch -- --check` 或完整 `pnpm run patch`，再运行测试和构建。

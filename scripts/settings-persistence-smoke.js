@@ -86,6 +86,11 @@ async function main() {
     ipcRenderer.send = () => {};
     ipcRenderer.sendSync = channel => {
       if (channel === CHANNELS.read) { const request = event(); ipcMain.emit(channel, request); assert.ok(Object.hasOwn(request, "returnValue"), "同步请求必须返回明确结果"); return request.returnValue; }
+      if (channel === "codex_desktop:get-preload-bootstrap-info") return {
+        buildFlavor: "prod", displays: [], sentryInitOptions: { appVersion: "fixture", codexAppSessionId: "fixture" },
+        networkOnlineKey: null, initialAppearance: { systemThemeVariant: "light", reducedMotionPreference: "no-preference", opaqueWindowSurfaceEnabled: false },
+        initialSwitchStatus: null,
+      };
       if (channel.endsWith("get-sentry-init-options")) return { appVersion: "fixture", codexAppSessionId: "fixture" };
       if (channel.endsWith("get-shared-object-snapshot")) return {};
       return "light";

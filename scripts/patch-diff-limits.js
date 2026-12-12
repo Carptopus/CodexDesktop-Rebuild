@@ -15,7 +15,8 @@
  * 超限文件会走 diff-too-large 分支被跳过/提示，不再全量入内存。
  * 不改 I1 的 64MB 总量上限（j1）、cat-file 的 5MB（k1）、turn-diff 的 1MB。
  *
- * 锚点：同一变量声明中连续出现 5MB、32MB、64MB 三个限制值，不依赖压缩变量名。
+ * 锚点：兼容旧版 5MB/32MB/64MB 连续声明及新版 diff 包装器内联常量。
+ * 主进程已拆成多个 build chunk，因此按功能内容定位，不绑定 worker.js。
  * 幂等：中间值已是 8MB 则跳过。写入前 acorn 校验。
  *
  * Usage:
@@ -24,7 +25,7 @@
  */
 const fs = require("fs");
 const acorn = require("acorn");
-const { locateBundles, relPath } = require("./patch-util");
+const { locateBuildFeatureBundles, relPath } = require("./patch-util");
 
 const FIVE_MB = 5 * 1024 * 1024;
 const OLD_DIFF_LIMIT = 32 * 1024 * 1024;
@@ -185,16 +186,13 @@ function main() {
     ["mac-arm64", "mac-x64", "win"].includes(a),
   );
 
-  const bundles = locateBundles({
-    dir: "build",
-    pattern: /^worker\.js$/,
+  const bundles = locateBuildFeatureBundles({
     platform,
+    label: "Git diff output limit",
+    match: (source) => source.includes("diff-too-large")
+      && source.includes("--no-ext-diff")
+      && source.includes("maxOutputBytes"),
   });
-
-  if (bundles.length === 0) {
-    console.log("  [skip] worker.js not found");
-    return;
-  }
 
   let patched = 0;
   let failed = 0;
