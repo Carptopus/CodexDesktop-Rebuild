@@ -64,7 +64,7 @@ pnpm run build:all
 - `check-update.js` 在平台检测失败时输出对应错误并以退出码 2 标记检测不完整，不保存部分结果；`fetch-msstore.js` 先筛选目标包，再对同一包摘要的下载地址查询执行有限重试。
 - `windows-artifacts.js` 与 `windows-maintenance.js` 记录官方来源和候选产物哈希，生成候选、验证发布门槛，并保证正式发布复用已经验收的同一 ZIP。
 - `windows-runtime-checks.js` 检查 Windows EXE / 原生模块架构及未修改组件哈希，实际加载 CUA、运行 code-mode host / rg 基础命令，并执行空白隔离桌面的启动、就绪和退出冒烟。
-- `browser-runtime-smoke.js` 检查四处同包浏览器运行时，执行真实方法验证网络策略原样传递，以及策略读取失败时停止连接；接入 Windows 成品检查。
+- `browser-runtime-smoke.js` 检查同包桌面浏览器入口与 core 的导入关系，以及桌面和浏览器插件的两份服务实现；执行真实方法验证网络策略原样传递，以及策略读取失败时停止连接，接入 Windows 成品检查。
 - `check-scripts.js`、`frontend-source-smoke.js`、`reading-layout-smoke.js` 和 `maintenance-smoke.js` 覆盖脚本语法、真实补丁资源、阅读设置及候选/发布拒绝路径。这些属于补丁结构回归，只证明补丁仍能安全命中和拒绝未知结构；首页、主题、MCP 等运行效果仍以独立 GUI 验收项为准。
 - `patch-realtime-voice-auth.js` 为 API-key 登录放行实时语音入口；实时会话仍由 app-server 使用当前 model provider 的 `base_url` 与认证创建，ChatGPT 工作区能力的认证限制保持不变。
 - 上游更新后应先执行 `pnpm run patch -- --check` 或完整 `pnpm run patch`，再运行测试和构建。

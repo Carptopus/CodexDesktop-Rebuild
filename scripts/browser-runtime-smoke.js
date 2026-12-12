@@ -7,12 +7,32 @@ const assert = require("node:assert/strict");
 const { parse } = require("acorn");
 const { key, literal, nodes, unique } = require("./patch-ast-util");
 
-const RUNTIME_DIRS = [
-  "cua_node/bin/node_modules/@oai/browser-desktop/scripts",
-  "cua_node/bin/node_modules/@oai/cua/dist/lib/js/oai_js_browser/dist/skill/scripts",
-  "plugins/openai-bundled/plugins/browser/scripts",
-  "plugins/openai-bundled/plugins/chrome/scripts",
+// 26.1209 的 CUA/Chrome 技能目录只保留 RPC 客户端，策略在这两份服务实现中处理。
+const RUNTIME_SERVICES = [
+  {
+    entry: "cua_node/bin/node_modules/@oai/browser-desktop/scripts/browser-service.mjs",
+    implementation: "cua_node/bin/node_modules/@oai/browser-desktop/scripts/browser-service-core.mjs",
+  },
+  {
+    entry: "plugins/openai-bundled/plugins/browser/scripts/browser-service.mjs",
+    implementation: "plugins/openai-bundled/plugins/browser/scripts/browser-service.mjs",
+  },
 ];
+
+function readPolicySource(resourcesRoot, { entry, implementation }) {
+  const source = fs.readFileSync(path.join(resourcesRoot, entry), "utf8");
+  if (entry === implementation) return source;
+  // 桌面入口延迟导入 core；核对真实导入，避免只验证未被入口使用的文件。
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  const bindings = new Map(ast.body.filter(node => node.type === "VariableDeclaration")
+    .flatMap(node => node.declarations).filter(node => node.id.type === "Identifier")
+    .map(node => [node.id.name, literal(node.init)]));
+  const target = `./${path.posix.relative(path.posix.dirname(entry), implementation)}`;
+  unique(nodes(ast, node => node.type === "ImportExpression" &&
+    (node.source.type === "Identifier" ? bindings.get(node.source.name) : literal(node.source)) === target),
+  `${entry} core 导入`);
+  return fs.readFileSync(path.join(resourcesRoot, implementation), "utf8");
+}
 
 function inspectPolicyMethods(source) {
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
@@ -60,14 +80,13 @@ async function verifyPolicySource(source) {
 
 async function verifyBrowserRuntime(resourcesRoot) {
   const results = [];
-  for (const relative of RUNTIME_DIRS) {
-    const file = path.join(resourcesRoot, relative, "browser-service.mjs");
+  for (const service of RUNTIME_SERVICES) {
     try {
-      await verifyPolicySource(fs.readFileSync(file, "utf8"));
+      await verifyPolicySource(readPolicySource(resourcesRoot, service));
     } catch (error) {
-      throw new Error(`浏览器 networkPolicy 检查失败 ${relative}: ${error.message}`, { cause: error });
+      throw new Error(`浏览器 networkPolicy 检查失败 ${service.entry} -> ${service.implementation}: ${error.message}`, { cause: error });
     }
-    results.push({ file: `${relative}/browser-service.mjs`, passed: true });
+    results.push({ entry: service.entry, file: service.implementation, passed: true });
   }
   return { passed: true, services: results };
 }
@@ -78,4 +97,4 @@ if (require.main === module) {
   verifyBrowserRuntime(path.resolve(resourcesRoot)).then(result => console.log(JSON.stringify(result, null, 2)))
     .catch(error => { console.error(error); process.exitCode = 1; });
 }
-module.exports = { RUNTIME_DIRS, verifyPolicySource, verifyBrowserRuntime };
+module.exports = { RUNTIME_SERVICES, verifyPolicySource, verifyBrowserRuntime };

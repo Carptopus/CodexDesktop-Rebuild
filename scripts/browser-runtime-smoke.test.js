@@ -1,6 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { verifyPolicySource } = require("./browser-runtime-smoke");
+const fs = require("node:fs");
+const path = require("node:path");
+const { verifyPolicySource, verifyBrowserRuntime } = require("./browser-runtime-smoke");
 const { patchSource } = require("./patch-windows-browser-routing");
 
 const SERVICE = `class Preferences {
@@ -9,11 +11,55 @@ const SERVICE = `class Preferences {
 class Client { attach(tabId, policy) { return this.sendSessionRequest("attach", { tabId, networkPolicy: policy }) } }
 class CDP { async attachTab(tabId) { await this.api.attach(tabId, await this.readNetworkPolicy()) } }`;
 
+function packageFixture(t) {
+  const root = path.resolve("browser-runtime-fixture");
+  const desktop = "cua_node/bin/node_modules/@oai/browser-desktop/scripts";
+  const plugin = "plugins/openai-bundled/plugins/browser/scripts/browser-service.mjs";
+  const files = new Map([
+    [`${desktop}/browser-service.mjs`, 'var core="./browser-service-core.mjs";var load=()=>import(core);export async function handleRpc(request){return(await load()).handleRpc(request)}'],
+    [`${desktop}/browser-service-core.mjs`, SERVICE],
+    [plugin, SERVICE],
+  ]);
+  t.mock.method(fs, "readFileSync", file => {
+    const relative = path.relative(root, file).replaceAll("\\", "/");
+    if (!files.has(relative)) throw Object.assign(new Error(`ENOENT: ${relative}`), { code: "ENOENT" });
+    return files.get(relative);
+  });
+  return { root, desktop, plugin, files };
+}
+
 test("执行实际方法，策略原样传递且读取失败后不发送 attach", async () => {
   await verifyPolicySource(SERVICE);
   await assert.rejects(verifyPolicySource(SERVICE.replace("networkPolicy: policy", "networkPolicy: {}")), /networkPolicy/);
   await assert.rejects(verifyPolicySource(SERVICE.replace("this.readNetworkPolicy()", "Promise.resolve({})")), /attachTab/);
   await assert.rejects(verifyPolicySource(SERVICE.replace("await this.config.readRequirements()", "null")), /readRequirements/);
+});
+
+test("新版包按入口检查两份真实服务，不要求客户端目录包含服务", async t => {
+  const { root, desktop, plugin, files } = packageFixture(t);
+  const result = await verifyBrowserRuntime(root);
+  assert.deepEqual(result, { passed: true, services: [
+    { entry: `${desktop}/browser-service.mjs`, file: `${desktop}/browser-service-core.mjs`, passed: true },
+    { entry: plugin, file: plugin, passed: true },
+  ] });
+  for (const file of [`${desktop}/browser-service-core.mjs`, plugin]) {
+    files.set(file, SERVICE.replace("networkPolicy: policy", "networkPolicy: {}"));
+    await assert.rejects(verifyBrowserRuntime(root), /networkPolicy 必须原样传给扩展/);
+    files.set(file, SERVICE);
+  }
+});
+
+test("新版服务入口、core 和插件服务缺失或导入漂移时必须失败", async t => {
+  const { root, desktop, plugin, files } = packageFixture(t);
+  for (const file of [`${desktop}/browser-service.mjs`, `${desktop}/browser-service-core.mjs`, plugin]) {
+    const source = files.get(file);
+    files.delete(file);
+    await assert.rejects(verifyBrowserRuntime(root), /ENOENT/);
+    files.set(file, source);
+  }
+  const entry = `${desktop}/browser-service.mjs`;
+  files.set(entry, files.get(entry).replace("./browser-service-core.mjs", "./unrelated.mjs"));
+  await assert.rejects(verifyBrowserRuntime(root), /core 导入 数量异常（0）/);
 });
 
 test("浏览器指引保留原生技能和换行，重复执行稳定", () => {
