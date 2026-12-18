@@ -34,6 +34,40 @@ function readPolicySource(resourcesRoot, { entry, implementation }) {
   return fs.readFileSync(path.join(resourcesRoot, implementation), "utf8");
 }
 
+function attachmentDependencies(source, ast, method) {
+  const declarations = new Map();
+  for (const statement of ast.body) {
+    if (statement.type === "FunctionDeclaration") declarations.set(statement.id.name, statement);
+    if (statement.type !== "VariableDeclaration") continue;
+    for (const item of statement.declarations) {
+      if (item.id.type !== "Identifier") continue;
+      if (typeof literal(item.init) === "number" ||
+          (item.init?.type === "ClassExpression" && item.init.superClass?.name === "Error")) {
+        declarations.set(item.id.name, item);
+      }
+    }
+  }
+  const selected = new Set();
+  function collect(fn) {
+    const parameters = new Set(fn.params.map(param => param.name));
+    const references = nodes(fn.body, node =>
+      ((node.type === "CallExpression" || node.type === "NewExpression") && node.callee.type === "Identifier") ||
+      (node.type === "Property" && key(node.key) === "deadlineMs" && node.value.type === "BinaryExpression"));
+    for (const ref of references) {
+      const name = (ref.callee ?? ref.value.right).name;
+      const declaration = declarations.get(name);
+      if (!declaration || parameters.has(name) || selected.has(declaration)) continue;
+      selected.add(declaration);
+      if (declaration.type === "FunctionDeclaration") collect(declaration);
+    }
+  }
+  collect(method.value);
+  return [...selected].map(node => {
+    const code = source.slice(node.start, node.end);
+    return node.type === "VariableDeclarator" ? `const ${code};` : code;
+  }).join("\n");
+}
+
 function inspectPolicyMethods(source) {
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   const methods = nodes(ast, node => node.type === "MethodDefinition");
@@ -50,23 +84,30 @@ function inspectPolicyMethods(source) {
   const attachTab = unique(methods.filter(method => key(method.key) === "attachTab" &&
     nodes(method.value.body, node => node.type === "CallExpression" &&
       key(node.callee.property) === "readNetworkPolicy").length === 1), "browser attachTab");
-  return { attach, attachTab };
+  const owner = unique(nodes(ast, node => node.type === "ClassBody" && node.body.includes(attachTab)), "attachTab 宿主");
+  const attachmentMethods = owner.body.filter(method => method.type === "MethodDefinition" &&
+    ["attachTab", "guardCurrentTabAttachment", "isTabAttached"].includes(key(method.key)));
+  return { attach, attachmentMethods, dependencies: attachmentDependencies(source, ast, attachTab) };
 }
 
 async function verifyPolicySource(source) {
   const methods = inspectPolicyMethods(source);
-  const load = method => vm.runInNewContext(`(class {${source.slice(method.start, method.end)}})`, {}, { timeout: 1000 });
-  const Client = load(methods.attach), client = new Client();
+  const load = (members, dependencies = "") => vm.runInNewContext(
+    `${dependencies}\n(class {${members.map(method => source.slice(method.start, method.end)).join("\n")}})`,
+    { setTimeout, clearTimeout }, { timeout: 1000 });
+  const Client = load([methods.attach]), client = new Client();
   client.sendSessionRequest = (method, params) => ({ method, params });
   const policy = { timeoutMs: 1000, constraints: [{ kind: "origins", mode: "denylist", patterns: ["https://blocked.example"] }] };
-  const CDP = load(methods.attachTab), cdp = new CDP();
+  const CDP = load(methods.attachmentMethods, methods.dependencies), cdp = new CDP();
   const requests = [];
   Object.assign(cdp, {
     readNetworkPolicy: async () => policy,
     api: { attach: (tabId, value) => { requests.push(client.attach(tabId, value)); } },
     enableFocusEmulation: async () => {},
     attachedTabIds: new Set(), initializingTabIds: new Set(),
-    emit: () => {}, runTabAttachHandlers: async () => {}, forgetAttachedTab: () => {},
+    tabAttachmentPromises: new Map([[7, Promise.resolve()]]),
+    emit: () => {}, runTabAttachHandlers: async (_tab, options) => options?.assertAttachmentCurrent?.(),
+    forgetAttachedTab: () => {},
   });
   await cdp.attachTab(7, {}, () => true);
   assert.equal(requests.length, 1);

@@ -35,6 +35,30 @@ test("执行实际方法，策略原样传递且读取失败后不发送 attach"
   await assert.rejects(verifyPolicySource(SERVICE.replace("await this.config.readRequirements()", "null")), /readRequirements/);
 });
 
+test("带期限的 attachTab 使用同模块声明，策略被替换或期限已过时检查失败", async () => {
+  const source = SERVICE.slice(0, SERVICE.indexOf("class CDP")) + `
+    var unused = initialiseBrowser(), limit = 30000, Expired = class extends Error {};
+    function check(state) { if (Date.now() >= state.deadlineMs) throw new Expired("expired") }
+    async function dispatch(state, send) { check(state); await send() }
+    class CDP {
+      async attachTab(tabId) {
+        const state = { deadlineMs: Date.now() + limit };
+        const policy = await this.readNetworkPolicy();
+        await dispatch(state, () => this.api.attach(tabId, policy));
+        this.attachedTabIds.add(tabId);
+        await this.runTabAttachHandlers(tabId, { assertAttachmentCurrent: this.guardCurrentTabAttachment(tabId) });
+      }
+      guardCurrentTabAttachment(tabId) {
+        return () => { if (!this.isTabAttached(tabId)) throw new Error("detached") }
+      }
+      isTabAttached(tabId) { return this.attachedTabIds.has(tabId) }
+    }`;
+  await verifyPolicySource(source);
+  await assert.rejects(verifyPolicySource(source.replace("limit = 30000", "limit = 0")), /expired/);
+  await assert.rejects(verifyPolicySource(source.replace("this.api.attach(tabId, policy)", "this.api.attach(tabId, {})")),
+    /networkPolicy 必须原样传给扩展/);
+});
+
 test("新版包按入口检查两份真实服务，不要求客户端目录包含服务", async t => {
   const { root, desktop, plugin, files } = packageFixture(t);
   const result = await verifyBrowserRuntime(root);
