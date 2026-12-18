@@ -287,13 +287,11 @@ function saveCompatibilityEvidence(
   destination = path.join(root, "patch-reports", "source-evidence"),
 ) {
   const signatures = ["shouldIncludeUpdater", "shouldIncludeWindowsUpdater", "shouldIncludeWindowsMsixUpdater",
-    "FlyoutSubmenuItem", "flyoutHeader", "data-model-picker-model-row", "data-model-picker-view", "modelListConfig",
-    "serviceTierAccess", "Failed to read service tier for request"];
+    "FlyoutSubmenuItem", "flyoutHeader", "data-model-picker-model-row", "data-model-picker-view", "modelListConfig"];
   const functionalSignatures = ["mcpServer/startupStatus/updated", "mention-discovery",
-    "Failed to sync local remote control enablement", "set-remote-control-connections-enabled",
-    "remote-connections/gate-bridge", "isConfigDataPending", "codex.profileFooter.settingsFallback",
-    "chatgptAccentPicker.ChatGptAccentPicker.updateError", "--color-image-generation-accent",
-    "supportsThreadTimeline", "submitDisabledReasons", "threadActions.copyConversationMarkdown",
+    "isConfigDataPending", "codex.profileFooter.settingsFallback",
+    "chatgptAccentPicker.ChatGptAccentPicker.updateError",
+    "submitDisabledReasons", "threadActions.copyConversationMarkdown",
     "deleteArchivedConversation", "settings.appearance.visualStyle"];
   const files = [];
   for (const [label, directory] of [["main", ".vite/build"], ["webview", "webview/assets"]]) {
@@ -318,15 +316,13 @@ function saveCompatibilityEvidence(
       const copied = label === "main" ? require("./patch-updater").auditUpdaterSource(text).length > 0
         : matches.includes("flyoutHeader") || matches.includes("data-model-picker-model-row")
           || matches.includes("data-model-picker-view") && matches.includes("modelListConfig");
-      const serviceTierEvidence = matches.includes("serviceTierAccess") &&
-        matches.includes("Failed to read service tier for request");
       const readingEvidence = matches.includes("settings.appearance.visualStyle") || name.endsWith(".css") && matches.some(match => match.startsWith("--"));
-      if (copied || serviceTierEvidence || readingEvidence || startupEvidence || frontendEvidence || settingsBridgeEvidence) {
+      if (copied || readingEvidence || startupEvidence || frontendEvidence || settingsBridgeEvidence) {
         const target = path.join(destination, label, name);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(file, target);
       }
-      files.push({ directory, name, matches, copied: copied || serviceTierEvidence || readingEvidence || startupEvidence || frontendEvidence || settingsBridgeEvidence, sha256: crypto.createHash("sha256").update(text).digest("hex") });
+      files.push({ directory, name, matches, copied: copied || readingEvidence || startupEvidence || frontendEvidence || settingsBridgeEvidence, sha256: crypto.createHash("sha256").update(text).digest("hex") });
     }
   }
 

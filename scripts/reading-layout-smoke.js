@@ -47,5 +47,5 @@ const server = http.createServer((req,res)=>{
   else if(req.url === "/settings"&&req.method==="POST"){let body="";req.on("data",chunk=>body+=chunk);req.on("end",()=>{try{settings={...settings,...JSON.parse(body)};res.setHeader("Content-Type","application/json; charset=utf-8");res.end(JSON.stringify(settings));}catch(error){res.statusCode=400;res.end(JSON.stringify({error:error.message}));}});}
   else{res.setHeader("Content-Type","text/html; charset=utf-8");res.end(html.replace("__SETTINGS_JSON__",JSON.stringify(settings)));}
 });
-let settings={readingWidthPercent:85,markdownBoldColorMode:"default",markdownBoldCustomColor:"#7c3aed",accentPreset:null};
+let settings={readingWidthPercent:85,markdownBoldColorMode:"default",markdownBoldCustomColor:"#7c3aed"};
 server.listen(Number(process.env.REBUILD_SMOKE_PORT || 0),"127.0.0.1",()=>console.log(`Reading smoke: http://127.0.0.1:${server.address().port}/`));

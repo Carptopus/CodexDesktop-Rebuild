@@ -3,19 +3,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const CHANNELS = Object.freeze({ read: "codex_rebuild:settings-read", write: "codex_rebuild:settings-write", changed: "codex_rebuild:settings-changed" });
-const DEFAULTS = Object.freeze({ readingWidthPercent: 50, markdownBoldColorMode: "default", markdownBoldCustomColor: "#7c3aed", accentPreset: null });
+const DEFAULTS = Object.freeze({ readingWidthPercent: 50, markdownBoldColorMode: "default", markdownBoldCustomColor: "#7c3aed" });
 const KEYS = Object.keys(DEFAULTS);
-const PRESETS = new Set(["default", "blue", "green", "yellow", "pink", "orange", "purple", "black", "custom"]);
 const MAX_BYTES = 64 * 1024;
 
 function validate(value, partial = false) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("本地外观配置必须是 JSON 对象");
   const keys = Reflect.ownKeys(value);
-  if (keys.some(key => !KEYS.includes(key)) || !partial && KEYS.some(key => !Object.hasOwn(value, key))) throw new Error("本地外观配置字段无效");
+  // 旧文件里的 accentPreset 只原样保留在磁盘上，不向页面提供，也不允许通过 IPC 写入。
+  if (keys.some(key => !KEYS.includes(key) && (partial || key !== "accentPreset")) ||
+      !partial && KEYS.some(key => !Object.hasOwn(value, key))) throw new Error("本地外观配置字段无效");
   if (Object.hasOwn(value, "readingWidthPercent") && (!Number.isInteger(value.readingWidthPercent) || value.readingWidthPercent < 50 || value.readingWidthPercent > 100 || value.readingWidthPercent % 5 !== 0)) throw new Error("正文宽度必须是 50 到 100 的 5% 档位");
   if (Object.hasOwn(value, "markdownBoldColorMode") && !["default", "accent", "custom"].includes(value.markdownBoldColorMode)) throw new Error("Markdown 粗体颜色模式无效");
   if (Object.hasOwn(value, "markdownBoldCustomColor") && (typeof value.markdownBoldCustomColor !== "string" || !/^#[0-9a-f]{6}$/.test(value.markdownBoldCustomColor))) throw new Error("Markdown 粗体自定义颜色必须是小写六位十六进制色值");
-  if (Object.hasOwn(value, "accentPreset") && value.accentPreset !== null && !PRESETS.has(value.accentPreset)) throw new Error("本地强调色预设无效");
   return value;
 }
 
@@ -34,7 +34,7 @@ function install({ codexHome, isTrustedIpcEvent, electron = require("electron") 
       bytes = fs.readFileSync(file);
     } catch (error) { if (error.code === "ENOENT") return snapshot(DEFAULTS); throw error; }
     if (bytes.length > MAX_BYTES) throw new Error("本地外观配置文件超过大小限制");
-    return snapshot(validate(JSON.parse(bytes.toString("utf8"))));
+    return validate(JSON.parse(bytes.toString("utf8")));
   };
   const forget = sender => {
     const stop = subscribers.get(sender);
@@ -58,7 +58,7 @@ function install({ codexHome, isTrustedIpcEvent, electron = require("electron") 
     // 同步 IPC 的所有拒绝/读取异常分支都必须设置 returnValue，避免 renderer 挂起。
     try {
       if (!isTrustedIpcEvent(event)) throw new Error("拒绝未受信任的本地外观配置读取");
-      remember(event.sender); event.returnValue = read();
+      remember(event.sender); event.returnValue = snapshot(read());
     } catch (error) { event.returnValue = { error: error.message || String(error) }; }
   };
   const onWrite = (event, patch) => {
@@ -68,7 +68,7 @@ function install({ codexHome, isTrustedIpcEvent, electron = require("electron") 
     remember(event.sender);
     const operation = pending.then(() => {
       // 排队后重新读取完整磁盘值，保留其他窗口刚写入的字段；无效文件禁止覆盖。
-      const value = snapshot(validate({ ...read(), ...update }));
+      const value = validate({ ...read(), ...update });
       const temporary = path.join(codexHome, `.codex-rebuild-settings.${process.pid}.${randomUUID()}.tmp`);
       let created = false, descriptor;
       try {
@@ -82,7 +82,7 @@ function install({ codexHome, isTrustedIpcEvent, electron = require("electron") 
         try { if (descriptor !== undefined) fs.closeSync(descriptor); }
         finally { if (created) fs.rmSync(temporary, { force: true }); }
       }
-      broadcast(value); return value;
+      broadcast(value); return snapshot(value);
     });
     pending = operation.catch(() => {});
     return operation;

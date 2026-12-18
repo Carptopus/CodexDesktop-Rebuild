@@ -18,7 +18,6 @@ const defaults = {
   readingWidthPercent: 50,
   markdownBoldColorMode: "default",
   markdownBoldCustomColor: "#7c3aed",
-  accentPreset: null,
 };
 let snapshot = { ...defaults };
 const listeners = new Set();

@@ -120,8 +120,8 @@ try {
   const frontendEvidence = [
     ["app-shared-fixture.js", "const sharedDefinitions=true;"],
     ["composer-content-fixture.js", "const composer={isConfigDataPending:false};"],
-    ["remote-control-fixture.js", "const event='set-remote-control-connections-enabled';"],
-    ["app-theme-fixture.js", "const theme={'--color-image-generation-accent':'blue'};"],
+    ["mcp-fixture.js", "const event='mcpServer/startupStatus/updated';"],
+    ["reading-layout-fixture.js", "const setting='settings.appearance.visualStyle';"],
   ];
   const settingsBridgeEvidence = [
     ["main-settings-fixture.js", "const options={isTrustedIpcEvent:trust,getContextForWebContents:getContext};"],

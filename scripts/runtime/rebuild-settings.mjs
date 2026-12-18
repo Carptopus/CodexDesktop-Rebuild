@@ -3,7 +3,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   readingWidthPercent: 50,
   markdownBoldColorMode: "default",
   markdownBoldCustomColor: "#7c3aed",
-  accentPreset: null,
 });
 export const SETTINGS_CHANGED = "codex-rebuild-settings-change";
 let current;

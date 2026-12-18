@@ -104,7 +104,7 @@ async function main() {
   }
   const a = renderer(), b = renderer(), outsider = renderer({ allowed: false }), subframe = renderer({ frame: false });
   const clean = value => JSON.parse(JSON.stringify(value));
-  const defaults = { readingWidthPercent: 50, markdownBoldColorMode: "default", markdownBoldCustomColor: "#7c3aed", accentPreset: null };
+  const defaults = { readingWidthPercent: 50, markdownBoldColorMode: "default", markdownBoldCustomColor: "#7c3aed" };
   assert.deepEqual(clean(a.bridge.read()), defaults); assert.equal(fs.existsSync(file), false, "缺文件读取不落盘");
   assert.deepEqual(clean(b.bridge.read()), defaults);
   assert.equal(typeof outsider.bridge.read().error, "string"); assert.equal(typeof subframe.bridge.read().error, "string");
@@ -125,7 +125,6 @@ async function main() {
     globalThis.document = { documentElement: { dataset }, getElementById: id => styles.get(id), createElement(tag) { assert.equal(tag, "style"); return { id: "", textContent: "" }; }, head: { append(style) { styles.set(style.id, style); } } };
     Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { throw new Error("独立配置流程禁止读取 localStorage"); } });
     const reading = await import(pathToFileURL(path.join(__dirname, "runtime", "reading-width.mjs")).href);
-    const accent = await import(pathToFileURL(path.join(__dirname, "runtime", "accent-presets.mjs")).href);
     const style = styles.get("codex-rebuild-reading-style");
     assert.deepEqual(widthsAtApply, ["70"], "首次样式直接使用持久值，没有先应用默认宽度");
     assert.equal(dataset.codexRebuildReadingWidth, "70"); assert.ok(style.textContent.includes("#407aed"));
@@ -137,20 +136,22 @@ async function main() {
     const fromSlider = JSON.parse(fs.readFileSync(file, "utf8"));
     assert.deepEqual(fromSlider, { ...saved, readingWidthPercent: 85 });
     assert.equal(dataset.codexRebuildReadingWidth, "85"); assert.ok(style.textContent.includes("max(48rem,85%)") && style.textContent.includes("#407aed"));
-    let localApplied = false;
-    await accent.selectAccentPreset(null, "green", () => { localApplied = true; }, () => { throw new Error("本地强调色不应选择账户预设"); });
-    assert.equal(localApplied, true); assert.equal(accent.readLocalAccentPreset(), "green");
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { ...fromSlider, accentPreset: "green" });
   } finally {
     for (const cleanup of effects) cleanup?.();
     for (const key of globalKeys) { const descriptor = originalGlobals.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; }
   }
-  await Promise.all([a.bridge.write({ readingWidthPercent: 85 }), b.bridge.write({ accentPreset: "blue" })]);
-  assert.deepEqual(clean(renderer().bridge.read()), { ...saved, readingWidthPercent: 85, accentPreset: "blue" });
-  const external = { ...saved, readingWidthPercent: 100, accentPreset: "green" };
+  fs.writeFileSync(file, JSON.stringify({ ...saved, accentPreset: "green" }));
+  assert.deepEqual(clean(a.bridge.read()), saved);
+  const [, result] = await Promise.all([a.bridge.write({ readingWidthPercent: 85 }), b.bridge.write({ markdownBoldCustomColor: "#123abc" })]);
+  const updated = { ...saved, readingWidthPercent: 85, markdownBoldCustomColor: "#123abc" };
+  assert.deepEqual(result, updated);
+  assert.deepEqual(latest, updated);
+  assert.deepEqual(clean(renderer().bridge.read()), updated);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { ...updated, accentPreset: "green" });
+  const external = { ...saved, readingWidthPercent: 100 };
   fs.writeFileSync(file, JSON.stringify(external));
   assert.deepEqual(await a.bridge.write({ markdownBoldColorMode: "accent" }), { ...external, markdownBoldColorMode: "accent" }, "写入前读取最新磁盘，保留外部修改");
-  for (const bad of [{ arbitraryPath: "ignored" }, { readingWidthPercent: 71 }, { accentPreset: "unknown" }, { markdownBoldColorMode: "invalid" }, { markdownBoldCustomColor: "red" }, { readingWidthPercent: null }]) await assert.rejects(a.bridge.write(bad));
+  for (const bad of [{ arbitraryPath: "ignored" }, { readingWidthPercent: 71 }, { accentPreset: "blue" }, { markdownBoldColorMode: "invalid" }, { markdownBoldCustomColor: "red" }, { readingWidthPercent: null }]) await assert.rejects(a.bridge.write(bad));
   const previous = fs.readFileSync(file, "utf8"), notifications = changes;
   const writeFile = fs.writeFileSync;
   let partialDescriptor;
@@ -178,9 +179,9 @@ async function main() {
     await assert.rejects(a.bridge.write({ readingWidthPercent: 75 })); assert.equal(fs.readFileSync(file, "utf8"), invalid, "损坏文件不被写入覆盖");
   }
   assert.equal(changes, notifications, "失败写入不广播"); fs.writeFileSync(file, previous);
-  stop(); await a.bridge.write({ accentPreset: null }); assert.equal(changes, notifications, "取消监听后不再回调");
+  stop(); await a.bridge.write({ readingWidthPercent: 80 }); assert.equal(changes, notifications, "取消监听后不再回调");
   b.sender.mainFrame.url = "https://example.invalid";
-  await a.bridge.write({ accentPreset: "pink" }); assert.equal(b.sender.listenerCount("destroyed"), 0, "导航离开可信页面后清除订阅");
+  await a.bridge.write({ readingWidthPercent: 90 }); assert.equal(b.sender.listenerCount("destroyed"), 0, "导航离开可信页面后清除订阅");
   a.destroy(); assert.equal(a.sender.listenerCount("destroyed"), 0);
   assert.deepEqual(fs.readdirSync(codexHome), ["codex-rebuild-settings.json"], "成功与失败后无临时文件残留");
   dispose(); assert.equal(ipcMain.listenerCount(CHANNELS.read), 0); assert.equal(handlers.size, 0);
@@ -189,7 +190,7 @@ async function main() {
   const drifted = fs.readFileSync(path.join(originalBuild, "preload.js"), "utf8").replaceAll("exposeInMainWorld", "driftedExposeInMainWorld");
   fs.writeFileSync(path.join(build, "preload.js"), drifted);
   assert.throws(() => patch(["--check"]), /electronBridge/); assert.equal(fs.readFileSync(path.join(build, "preload.js"), "utf8"), drifted, "锚点漂移失败不写入");
-  console.log("[ok] 真实 main/preload 与生产外观模块贯通：首屏持久值、滑杆/强调色保存、重载、并发补丁、部分写入/落盘失败、可信广播及锚点漂移拒绝");
+  console.log("[ok] 真实 main/preload 与生产外观模块贯通：首屏持久值、滑杆与粗体颜色保存、重载、并发补丁、部分写入/落盘失败、可信广播及锚点漂移拒绝");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   // 只清理本脚本刚创建的随机目录，不处理调用者提供的父目录。

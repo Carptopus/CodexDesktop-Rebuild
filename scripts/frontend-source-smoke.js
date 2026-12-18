@@ -19,10 +19,7 @@ function verifyFrontendSource(assets) {
     return require("./frontend-rspack-smoke").verifyRspackFrontend(assets);
   }
   const files = fs.readdirSync(assets).filter(name => name.endsWith(".js"));
-  const markers = ["const __codexQuotaThreadProvider=", "codex-rebuild-local-accent-presets:theme",
-    "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
-    "CodexRebuildRemoteControlAuthIsolation", "CodexRebuildRemoteControlGateAuthIsolation",
-    "CodexRebuildServiceTierApiKeyRequest", "CodexRebuildSidebarUsage"];
+  const markers = ["const __codexQuotaThreadProvider=", "CodexRebuildMcpStatusRefresh", "CodexRebuildSidebarUsage"];
   const markedSources = new Map();
   for (const name of files) {
     const text = fs.readFileSync(path.join(assets, name), "utf8");
@@ -98,46 +95,12 @@ function verifyFrontendSource(assets) {
   const settingsSource = fs.readFileSync(path.join(assets, settings[0]), "utf8");
   assert.match(settingsSource, /jsx\)\(__CodexRebuildReadingWidth/);
   assert.match(settingsSource, /codex-rebuild-reading-width:visual-card/);
-  assert.match(settingsSource, /codex-rebuild-local-accent-presets:settings/);
-  assert.match(settingsSource, /codex-rebuild-accent-presets\.js/);
-  assert.match(settingsSource, /__codexSelectAccentPreset/);
-  const themeSource = markedSource("codex-rebuild-local-accent-presets:theme");
-  assert.match(themeSource, /__codexResolveAccentPreset/);
-  assert.match(themeSource, /accentSource:`chatgpt`/);
-  const timelineSource = markedSource("CodexRebuildThreadTimeline");
-  assert.match(timelineSource,
-    /supportsThreadTimeline\(\)\{return\s*[A-Za-z_$][\w$]*\(this\.hostId,this\.requestClient\.getAppServerVersion\(\)\)\/\* CodexRebuildThreadTimeline \*\//);
   const mcpRefreshSource = markedSource("CodexRebuildMcpStatusRefresh");
   assert.match(mcpRefreshSource, /toolsAndAuthOnly/);
   assert.match(mcpRefreshSource, /mention-discovery/);
   assert.match(mcpRefreshSource, /refetchType:`none`/);
   assert.match(mcpRefreshSource, /===`full`/);
   assert.match(mcpRefreshSource, /CodexRebuildMcpStatusRefresh \*\/\)\},250\)/);
-  const remoteControlSource = markedSource("CodexRebuildRemoteControlAuthIsolation");
-  const remoteGateSource = markedSource("CodexRebuildRemoteControlGateAuthIsolation");
-  assert.match(remoteControlSource, /__codexRemoteAccount\?\.authMethod!==`chatgpt`/);
-  // 新版官方目录 atom 为只读派生值；旧版仍需清理可写存储，二者均校验认证隔离。
-  assert.equal(require("./patch-remote-control").patchSource(remoteControlSource).status, "already-patched");
-  if (!remoteControlSource.includes("CodexRebuildRemoteControlCatalog")) {
-    assert.match(remoteControlSource, /__codexSetRemoteEnabled\(!1\)/);
-  }
-  assert.match(remoteGateSource, /__codexRemoteGateAccount\?\.authMethod===`chatgpt`/);
-  assert.match(remoteGateSource, /__codexRemoteGateAccount\?\.authLoading/);
-  assert.doesNotMatch(remoteControlSource, /codex-remote-gate:/);
-  assert.doesNotMatch(remoteGateSource, /codex-remote-gate:/);
-  const serviceTierSource = markedSource("CodexRebuildServiceTierApiKeyRequest");
-  assert.match(serviceTierSource, /CodexRebuildServiceTierApiKeyAuth/);
-  assert.match(serviceTierSource, /CodexRebuildServiceTierApiKeyAccess/);
-  assert.match(serviceTierSource, /\{fast:!0,ultrafast:!0\}\/\* CodexRebuildServiceTierApiKeyRequest \*\//);
-  const accentModule = fs.readFileSync(path.join(assets, "codex-rebuild-accent-presets.js"), "utf8");
-  assert.match(accentModule, /ACCENT_PRESET_STORAGE_KEY = "accentPreset"/);
-  assert.match(accentModule, /readSettings/);
-  assert.match(accentModule, /writeSettings/);
-  assert.doesNotMatch(accentModule, /localStorage/);
-  assert.match(accentModule, /export function resolveAccentPreset/);
-  assert.match(accentModule, /preset == null \|\| preset === "default" \? "blue" : preset/);
-  assert.match(accentModule, /CUSTOM_ACCENT_PRESET = "custom"/);
-  assert.doesNotMatch(accentModule, /getComputedStyle|#[0-9a-f]{6}/i);
   const readingModule = fs.readFileSync(path.join(assets, "codex-rebuild-reading-width.js"), "utf8");
   assert.match(readingModule, /MIN_WIDTH_PERCENT = 50/);
   assert.match(readingModule, /MAX_WIDTH_PERCENT = 100/);
@@ -170,7 +133,7 @@ function verifyFrontendSource(assets) {
   assert.equal(fs.readFileSync(path.join(assets, usagePatch.MODULE), "utf8"),
     fs.readFileSync(path.join(__dirname, "runtime", "sidebar-usage.mjs"), "utf8"));
   assert.match(dialogs, /codex-rebuild-dialog-editor h-\[720px\] max-w-full max-h-full/);
-  return { passed: true, quotaScenarios: results, threadTimelineEnabled: true, mcpStatusRefreshGoverned: true, remoteControlAuthIsolated: true, apiKeyServiceTiers: true, nativeAppearanceRow: true, nativeAccentThemePipeline: true, dialogHeightPreserved: true };
+  return { passed: true, quotaScenarios: results, mcpStatusRefreshGoverned: true, nativeAppearanceRow: true, dialogHeightPreserved: true };
 }
 if (require.main === module) {
   Promise.resolve(verifyFrontendSource(path.resolve(process.argv[2] || "src/win/_asar/webview/assets")))

@@ -8,7 +8,6 @@ files.push("../forge.config.js");
 files.push("runtime/rebuild-test-isolation.cjs");
 files.push("runtime/rebuild-test-environment.cjs");
 files.push("runtime/reading-width.mjs");
-files.push("runtime/accent-presets.mjs");
 files.push("runtime/sidebar-usage.mjs");
 files.push("runtime/rebuild-settings.cjs");
 files.push("runtime/rebuild-settings.mjs");

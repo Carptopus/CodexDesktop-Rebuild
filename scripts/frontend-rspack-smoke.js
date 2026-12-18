@@ -11,32 +11,18 @@ const {
   frontendFiles,
   rspackModules,
   moduleImports,
-  moduleExports,
   findFrontendModules,
 } = require("./rspack-util");
 
 const quota = require("./patch-provider-quota");
-const timeline = require("./patch-thread-timeline");
 const mcp = require("./patch-mcp-status-refresh");
-const accent = require("./patch-accent-presets");
-const fast = require("./patch-fast-mode");
 const pet = require("./patch-hide-pet-menu");
 const invite = require("./patch-hide-invite-menu");
 const sidebar = require("./patch-sidebar-usage");
 const reading = require("./patch-reading-layout");
-const remote = require("./patch-remote-control");
 
 const TOKENS = [
-  quota.MARKER, "modelProvider||null",
-  "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
-  "CodexRebuildServiceTierApiKey", "codex-rebuild-local-accent-presets",
-  "codex-rebuild-hide-pet-menu", "codex-rebuild-hide-invite-menu",
-  "CodexRebuildSidebarUsage", "CodexRebuildRemoteControl",
-  "accountId:null,accountLoading:!0,", "codex-rebuild-reading-width",
-  "codex-rebuild-dialog-default", "codex.profileFooter.settingsFallback",
-  "chatgptAccentPicker.ChatGptAccentPicker.updateError",
-  "--color-background-user-message", "settings.appearance.visualStyle",
-  "supportsThreadTimeline", "Failed to read service tier for request",
+  quota.MARKER, mcp.MARKER, pet.MARKER, invite.MARKER, "codex-rebuild-dialog-default",
 ];
 
 const property = node => {
@@ -60,13 +46,6 @@ function walk(node, visit) {
   }
 }
 
-function smallest(source, types, position) {
-  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
-  return nodes(ast, node => types.includes(node.type) &&
-    node.start <= position && node.end >= position)
-    .sort((left, right) => left.end - left.start - (right.end - right.start))[0];
-}
-
 function moduleIndex(assets) {
   const modules = [];
   for (const file of frontendFiles(assets)) {
@@ -80,10 +59,7 @@ function moduleIndex(assets) {
     assert.ok(found.length, `${label}必须存在`);
     return found;
   };
-  return {
-    assets, modules, copies,
-    one(marker, label) { return unique(modules.filter(module => module.source.includes(marker)), label); },
-  };
+  return { assets, copies };
 }
 
 function verifyModernQuota(target, metadata, selector) {
@@ -251,31 +227,6 @@ const QUOTA_SCENARIOS = [
     ["新建云原型不绕过", "local", "https://provider.example/v1", { kind: "new", cloud: true }, true],
     ["第三方真实加载错误仍阻止发送", "local", "https://provider.example/v1", { loading: true }, true],
 ];
-
-function verifyTimeline(target) {
-  const result = timeline.patchSource(target.source);
-  assert.equal(result.status, "already-patched");
-  const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
-  const method = nodes(ast, node => node.type === "MethodDefinition" &&
-    property(node) === "supportsThreadTimeline" &&
-    has(result.source, node, timeline.MARKER))[0];
-  assert.ok(method);
-  const returned = method.value.body.body[0].argument;
-  let version;
-  const callee = returned.callee.type === "SequenceExpression"
-    ? returned.callee.expressions.at(-1) : returned.callee;
-  const versionCheck = (_host, value) => value === "supported";
-  const context = vm.createContext(callee.type === "MemberExpression"
-    ? { [callee.object.name]: { [property(callee)]: versionCheck } }
-    : { [callee.name]: versionCheck });
-  vm.runInContext(`class X{${text(result.source, method)}};globalThis.X=X`, context);
-  const value = new context.X();
-  value.hostId = {};
-  value.requestClient = { getAppServerVersion: () => version };
-  version = "supported"; assert.equal(value.supportsThreadTimeline(), true);
-  version = "old"; assert.equal(value.supportsThreadTimeline(), false);
-  return true;
-}
 
 function verifyMcpThreePart(target) {
   const result = mcp.patchRspackSource(target.source);
@@ -556,253 +507,14 @@ function verifyMcp(target) {
   return threePartHook ? verifyMcpThreePart(target) : verifyMcpLegacy(target);
 }
 
-function moduleRequire(target, state) {
-  const exports = {};
-  const imports = moduleImports(target);
-  const roles = new Map();
-  const bindMember = (member, implementation, label) => {
-    assert.equal(member?.type, "MemberExpression", label);
-    const imported = unique(imports.filter(item => item.local === member.object.name), label);
-    const role = roles.get(imported.id) ?? {};
-    role[property(member)] = implementation;
-    roles.set(imported.id, role);
-  };
-  const bindImport = (pattern, methods, label) => {
-    const local = pattern.exec(target.source)?.[1];
-    const imported = unique(imports.filter(item => item.local === local), label);
-    const role = roles.get(imported.id) ?? {};
-    Object.assign(role, methods);
-    roles.set(imported.id, role);
-  };
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.c\)\(/, {
-    c: () => state.cache,
-  }, "Fast settings cache import");
-  if (target.source.includes("?.hostId")) {
-    const ast = parse(target.source, { ecmaVersion: "latest" });
-    const query = unique(nodes(ast, node => node.type === "VariableDeclarator" &&
-      node.id.type === "ObjectPattern" && props(node.id).data && props(node.id).isPending &&
-      node.init?.type === "CallExpression"), "Fast 查询解构");
-    const data = props(query.id).data.name;
-    bindMember(query.init.callee, () => ({ data: state.data, isPending: state.pending,
-      isLoadingError: false, refetch: () => {} }), "Fast query import");
-    const auth = unique(nodes(ast, node => node.type === "VariableDeclarator" &&
-      node.init?.type === "CallExpression" && node.init.callee.type === "MemberExpression" &&
-      nodes(ast, child => child.type === "MemberExpression" &&
-        child.object?.name === node.id.name && property(child) === "authMethod").length),
-    "Fast 当前认证读取");
-    bindMember(auth.init.callee, () => state.auth, "Fast auth import");
-    const map = unique(nodes(ast, node => node.type === "CallExpression" &&
-      node.callee.type === "MemberExpression" && node.arguments.length === 1 &&
-      node.arguments[0]?.name === data), "Fast requirements 转换");
-    bindMember(map.callee, value => value.access, "Fast access import");
-    const queryKey = query.init.arguments[0];
-    bindMember(queryKey, "query", "Fast query key import");
-  } else {
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.Ul\)\(/, {
-    Ul: () => state.host,
-  }, "Fast settings host import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\._U\)\(/, {
-    _U: () => ({ data: state.data, isPending: state.pending }),
-  }, "Fast settings query import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.W6\)\(/, {
-    W6: value => value.access,
-  }, "Fast settings access import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.tn\)\(/, {
-    tn: () => state.auth,
-  }, "Fast settings auth import");
-  bindImport(/([A-Za-z_$][\w$]*)\.Dc\)/, {
-    Dc: "host",
-  }, "Fast settings host id import");
-  bindImport(/([A-Za-z_$][\w$]*)\.b9\b/, {
-    b9: "query",
-  }, "Fast settings query key import");
-  }
-  const namespace = id => new Proxy({}, {
-    get(_target, name) {
-      if (name === "then") return undefined;
-      return roles.get(id)?.[name];
-    },
-  });
-  const root = new Proxy(function require() {}, {
-    get(_target, name) {
-      if (name === "then") return undefined;
-      if (name === "d") return (value, _first, second) => Object.assign(value, second ?? _first);
-      return undefined;
-    },
-    apply(_target, _thisArg, [id]) { return namespace(String(id)); },
-  });
-  vm.runInContext(target.source, vm.createContext({
-    [target.requireName]: root, [target.exportsName]: exports,
-  }));
-  return exports;
-}
-
-function verifyFastSettings(target) {
-  const result = fast.patchRspackSource(target.source, "settings");
-  assert.equal(result.status, "already-patched");
-  const state = {};
-  const exports = moduleRequire(target, state);
-  const useAccess = Object.values(exports).find(value => typeof value === "function");
-  const run = (auth, pending) => {
-    Object.assign(state, {
-        auth, pending, cache: Array(32).fill(Symbol()), host: {},
-      data: { access: { fast: false, ultrafast: true } },
-    });
-    return useAccess({});
-  };
-  assert.deepEqual(JSON.parse(JSON.stringify(run({ authMethod: "apikey" }, true))), {
-    serviceTierAccess: { fast: true, ultrafast: true }, isLoading: false,
-  });
-  assert.equal(run({ authMethod: "chatgpt" }, true).serviceTierAccess, null);
-  assert.deepEqual(JSON.parse(JSON.stringify(run({ authMethod: "chatgpt" }, false).serviceTierAccess)),
-    { fast: false, ultrafast: true });
-  return true;
-}
-
-async function verifyFastRequest(target) {
-  const source = fast.patchRspackSource(target.source, "request").source;
-  const exported = moduleExports({ ...target, source })[0];
-  const imports = moduleImports(target);
-  const requestFunction = parse(`(${exported.value})`, { ecmaVersion: "latest" })
-    .body[0].expression;
-  const [requestContext, requestHost] = requestFunction.params.map(param => param.name);
-  assert.ok(requestContext && requestHost, "Fast 请求函数参数结构未知");
-  let authMethod, requirements = 0;
-  const cachesRequirements = requestFunction.params.length === 2 && exported.value.includes("query.setData");
-  const roles = new Map();
-  const bindImport = (pattern, methods, label) => {
-    const local = pattern.exec(source)?.[1];
-    const imported = unique(imports.filter(item => item.local === local), label);
-    const role = roles.get(imported.id) ?? {};
-    Object.assign(role, methods);
-    roles.set(imported.id, role);
-  };
-  if (cachesRequirements) {
-    const bindCall = (call, implementation, label) => {
-      const callee = call.callee.type === "SequenceExpression" ? call.callee.expressions.at(-1) : call.callee;
-      assert.equal(callee.type, "MemberExpression", label);
-      const imported = unique(imports.filter(item => item.local === callee.object.name), label);
-      const role = roles.get(imported.id) ?? {};
-      role[property(callee)] = implementation;
-      roles.set(imported.id, role);
-    };
-    const auth = unique(nodes(requestFunction, node => node.type === "AwaitExpression" &&
-      node.argument.type === "CallExpression" && node.argument.arguments.length === 2 &&
-      node.argument.arguments[0]?.name === requestContext &&
-      node.argument.arguments[1]?.name === requestHost), "Fast 请求认证调用");
-    bindCall(auth.argument, async () => authMethod, "Fast auth import");
-    const requirement = unique(nodes(requestFunction, node => node.type === "VariableDeclarator" &&
-      node.init?.type === "AwaitExpression" && node.init.argument.type === "CallExpression" &&
-      node.init.argument.arguments.length === 3), "Fast 请求 requirements 调用");
-    bindCall(requirement.init.argument, async () => {
-      requirements++;
-      return { access: { fast: false, ultrafast: false } };
-    }, "Fast requirements import");
-    const map = unique(nodes(requestFunction, node => node.type === "CallExpression" &&
-      node.callee.type === "MemberExpression" && node.arguments.length === 1 &&
-      node.arguments[0]?.name === requirement.id.name), "Fast 请求权限转换");
-    bindCall(map, value => value.access, "Fast access import");
-    const write = unique(nodes(requestFunction, node => node.type === "CallExpression" &&
-      property(node.callee) === "setData"), "Fast requirements 缓存写入");
-    bindCall({ callee: write.arguments[0] }, "requirements", "Fast requirements key import");
-  } else {
-  bindImport(new RegExp(`\\(0,([A-Za-z_$][\\w$]*)\\.s\\)\\(${requestContext},${requestHost}\\)`), {
-    s: async () => authMethod,
-  }, "service tier auth import");
-  bindImport(new RegExp(`\\(0,([A-Za-z_$][\\w$]*)\\.Wr\\)\\(${requestContext},${requestHost},\\{`), {
-    Wr: async () => {
-      requirements++;
-      return { access: { fast: false, ultrafast: false } };
-    },
-    b9: "requirements",
-  }, "service tier requirements import");
-  bindImport(/\(0,([A-Za-z_$][\w$]*)\.W6\)\([A-Za-z_$][\w$]*\)/, {
-    W6: value => value.access,
-  }, "service tier access import");
-  }
-  if (!cachesRequirements) {
-    bindImport(/\(0,([A-Za-z_$][\w$]*)\.E_\)\(/, {
-      E_: (...args) => args.at(-1),
-    }, "service tier result import");
-    bindImport(/\(0,([A-Za-z_$][\w$]*)\.qh\)\(/, {
-      qh: (_value, fallback) => fallback,
-    }, "service tier config import");
-    bindImport(/\(0,([A-Za-z_$][\w$]*)\.ig\)\(/, {
-      ig: async () => ({ config: {} }),
-    }, "service tier config loader import");
-    bindImport(/\(0,([A-Za-z_$][\w$]*)\.Y\$\)\(/, {
-      Y$: () => ({ service_tier: {}, model: "fixture" }),
-    }, "service tier model config import");
-    bindImport(/return ([A-Za-z_$][\w$]*)\.v\.error/, {
-      v: { error() {} },
-    }, "service tier logger import");
-  }
-  const namespace = id => new Proxy({}, {
-    get(_target, name) {
-      if (name === "then") return undefined;
-      return roles.get(id)?.[name];
-    },
-  });
-  const root = new Proxy(function require() {}, {
-    get(_target, name) {
-      if (name === "then") return undefined;
-      if (name === "d") return (value, _first, second) => Object.assign(value, second ?? _first);
-      return undefined;
-    },
-    apply(_target, _thisArg, [id]) { return namespace(String(id)); },
-  });
-  const context = vm.createContext({ [target.requireName]: root, [target.exportsName]: {} });
-  vm.runInContext(target.source, context);
-  vm.runInContext(`globalThis.request=(${exported.value})`, context);
-  const writes = [];
-  const store = { query: { setData: (...args) => writes.push(args) }, get: () => ({ type: "fromConfig" }) };
-  for (const method of ["apikey", "chatgpt", "personalAccessToken", "amazonBedrock", "copilot"]) {
-    authMethod = method; requirements = 0; writes.length = 0;
-    const value = await context.request(store, "local", "model", undefined);
-    const expected = method === "apikey" ? { fast: true, ultrafast: true }
-      : method === "copilot" ? null : { fast: false, ultrafast: false };
-    assert.deepEqual(JSON.parse(JSON.stringify(value)), expected, method);
-    assert.equal(requirements, ["chatgpt", "personalAccessToken", "amazonBedrock"].includes(method) ? 1 : 0);
-    if (cachesRequirements) {
-      assert.equal(writes.length, requirements, method);
-      if (requirements) {
-        assert.equal(writes[0][0], "requirements");
-        assert.deepEqual(JSON.parse(JSON.stringify(writes[0][1])), { authMethod: method, hostId: "local" });
-      }
-    }
-  }
-  return true;
-}
-
-function verifyAppearance(index, settingsTargets, themeTargets) {
-  for (const target of settingsTargets) {
-    assert.equal(accent.patchSettingsSource(target.source).status, "already-patched");
-  }
-  const runtime = fs.readFileSync(path.join(index.assets, accent.MODULE), "utf8");
-  assert.ok(sameText(runtime, fs.readFileSync(path.join(__dirname, "runtime", "accent-presets.mjs"), "utf8")));
-  for (const target of themeTargets) {
-    const theme = accent.patchThemeSource(target.source);
-    assert.equal(theme.status, "already-patched");
-    const ast = parse(theme.source, { ecmaVersion: "latest", sourceType: "module" });
-    const injected = unique(nodes(ast, node => node.type === "VariableDeclaration" &&
-      node.declarations.some(item => item.id.name === "__codexAccentPreset")), "主题注入");
-    const renderer = smallest(theme.source, ["FunctionDeclaration"], injected.start);
-    const injectedIf = nodes(renderer, node => node.type === "IfStatement" &&
-      has(theme.source, node, "__codexAccentPreset"))[0];
-    assert.ok(injected && injectedIf && has(theme.source, injectedIf, "accentSource:`chatgpt`"));
-  }
-  const readingRuntime = fs.readFileSync(path.join(index.assets, "codex-rebuild-reading-width.js"), "utf8");
-  assert.ok(sameText(readingRuntime,
-    fs.readFileSync(path.join(__dirname, "runtime", "reading-width.mjs"), "utf8")));
+function verifyReading(index, settingsTarget) {
   const settings = fs.readFileSync(path.join(index.assets, "codex-rebuild-reading-width.js"), "utf8");
+  assert.ok(sameText(settings,
+    fs.readFileSync(path.join(__dirname, "runtime", "reading-width.mjs"), "utf8")));
   assert.match(settings, /MIN_WIDTH_PERCENT = 50/);
   assert.match(settings, /MAX_WIDTH_PERCENT = 100/);
   assert.match(settings, /WIDTH_STEP = 5/);
   assert.match(settings, /type: "range"/);
-  return true;
-}
-
-function verifyReading(index, settingsTarget) {
   assert.equal(reading.patchSettings(settingsTarget.source), settingsTarget.source,
     "阅读宽度设置必须已是完整补丁");
   assert.match(settingsTarget.source, /jsx\)\(__CodexRebuildReadingWidth/);
@@ -844,31 +556,6 @@ function verifyHidden(petTargets, inviteTargets) {
   return true;
 }
 
-function verifyRemote(index) {
-  const accounts = index.modules.filter(module =>
-    ["authenticatedAccountId", "authLoading", "supportedSurface", "hasChatGptToken"]
-      .every(value => module.source.includes(value)) &&
-    module.source.includes("accountId:null,accountLoading:!0,"));
-  assert.ok(accounts.length, "Remote Control 当前账户模块必须存在");
-  assert.equal(new Set(accounts.map(module => module.id)).size, 1);
-  const auth = accounts[0], authAst = parse(auth.source, {
-    ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true,
-  });
-  const atom = unique(nodes(authAst, node => node.type === "VariableDeclarator" &&
-    node.init?.type === "CallExpression" &&
-    ["accountLoading", "authLoading", "requiresAuth", "supportedSurface"]
-      .every(value => has(auth.source, node.init, value))), "当前账户 Atom");
-  const exported = unique(moduleExports(auth).filter(item => item.value === atom.id.name));
-  const targets = index.modules.filter(module =>
-    module.source.includes(remote.MARKER) &&
-    module.source.includes("CodexRebuildRemoteControlGateAuthIsolation"));
-  assert.ok(targets.length);
-  for (const target of targets) assert.equal(remote.patchRspackSource(target.source, {
-    requireName: target.requireName, authId: auth.id, authExport: exported.exported,
-  }).status, "already-patched");
-  return true;
-}
-
 function verifySidebarWithExistingSmoke(assets) {
   const result = spawnSync(process.execPath, [
     path.join(__dirname, "sidebar-usage-smoke.js"), "--assets", assets,
@@ -877,7 +564,7 @@ function verifySidebarWithExistingSmoke(assets) {
   return result.stdout.trim();
 }
 
-function verifyRspackFrontend(assets) {
+async function verifyRspackFrontend(assets) {
   const index = moduleIndex(path.resolve(assets));
   const metadata = quota.rspackProviderMetadata(index.assets);
   const quotaCopies = index.copies(quota.MARKER, "Provider quota");
@@ -888,52 +575,26 @@ function verifyRspackFrontend(assets) {
     else verifyQuota(target, metadata);
   }
 
-  index.copies(timeline.MARKER, "timeline").forEach(verifyTimeline);
   index.copies(mcp.MARKER, "MCP").forEach(verifyMcp);
-  verifyRemote(index);
-
-  const settingsCopies = index.copies(fast.SETTINGS_ACCESS_MARKER, "Fast 设置");
-  const requestCopies = index.copies(fast.REQUEST_ACCESS_MARKER, "Fast 请求");
-  assert.ok(settingsCopies.length && requestCopies.length, "Fast 设置和请求模块必须存在");
-  assert.equal(new Set(settingsCopies.map(target => target.id)).size, 1,
-    "Fast 设置副本必须来自同一原生模块");
-  assert.equal(new Set(requestCopies.map(target => target.id)).size, 1,
-    "Fast 请求副本必须来自同一原生模块");
-  settingsCopies.forEach(verifyFastSettings);
-  requestCopies.forEach(target => assert.equal(
-    fast.patchRspackSource(target.source, "request").status, "already-patched"));
-
-  const accentSettings = index.copies(accent.SETTINGS_MARKER, "强调色设置");
-  const themes = index.copies(accent.THEME_MARKER, "强调色主题");
-  verifyAppearance(index, accentSettings, themes);
   const readingSettings = unique(findFrontendModules(index.assets, {
     all: ["settings.appearance.visualStyle", "chatgptAccentPicker.ChatGptAccentPicker.updateError"],
   }), "外观设置");
   verifyReading(index, readingSettings);
   verifyHidden(index.copies(pet.MARKER, "Pet"), index.copies(invite.MARKER, "邀请"));
 
-  return Promise.all(requestCopies.map(verifyFastRequest))
-    .then(() => sidebar.findRspackSidebarTarget(index.assets))
-    .then(target => {
-      assert.ok(target.usageAtomExpression);
-      const output = verifySidebarWithExistingSmoke(index.assets);
-      return {
-        passed: true,
-        quotaScenarios: quotaCopies.length * QUOTA_SCENARIOS.length,
-        quotaCopies: quotaCopies.length,
-        fastSettingsCopies: settingsCopies.length,
-        fastRequestCopies: requestCopies.length,
-        threadTimelineEnabled: true,
-        mcpStatusRefreshGoverned: true,
-        remoteControlAuthIsolated: true,
-        apiKeyServiceTiers: true,
-        nativeAppearanceRow: true,
-        nativeAccentThemePipeline: true,
-        dialogHeightPreserved: true,
-        sidebarUsage: output,
-        sharedUsageAtom: target.usageAtomExpression,
-      };
-    });
+  const target = await sidebar.findRspackSidebarTarget(index.assets);
+  assert.ok(target.usageAtomExpression);
+  const output = verifySidebarWithExistingSmoke(index.assets);
+  return {
+    passed: true,
+    quotaScenarios: quotaCopies.length * QUOTA_SCENARIOS.length,
+    quotaCopies: quotaCopies.length,
+    mcpStatusRefreshGoverned: true,
+    nativeAppearanceRow: true,
+    dialogHeightPreserved: true,
+    sidebarUsage: output,
+    sharedUsageAtom: target.usageAtomExpression,
+  };
 }
 
 if (require.main === module) {
@@ -945,4 +606,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyFastSettings, verifyFastRequest, verifyRspackFrontend };
+module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyRspackFrontend };
