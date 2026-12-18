@@ -87,7 +87,8 @@ function returnsNull(statement) {
 }
 
 function findSettingsTarget(ast, source) {
-  const candidates = [];
+  const inlineCandidates = [];
+  const helperCandidates = [];
   for (const fn of nodes(ast, isFunctionNode)) {
     const fnSource = source.slice(fn.start, fn.end);
     if (!["serviceTierAccess", "isLoading", "chatgpt", "personalAccessToken", "authMethod"]
@@ -117,14 +118,101 @@ function findSettingsTarget(ast, source) {
         && item.operator === "!=" && (literal(item.left) === null || literal(item.right) === null)).length === 1;
     }, { skipNestedFunctions: true });
     if (pendingTerms.length !== 1 || accessConditions.length !== 1) continue;
-    candidates.push({
-      authDeclaration,
+    inlineCandidates.push({
+      auth: authDeclaration.init,
       authExpression,
       gate,
       pending: pendingTerms[0],
       access: accessConditions[0],
     });
   }
+
+  if (inlineCandidates.length === 1) return inlineCandidates[0];
+  if (inlineCandidates.length > 1) {
+    throw new Error(`serviceTierAccess 设置门槛数量异常（${inlineCandidates.length}）`);
+  }
+
+  // 26.1215 起认证白名单拆成独立 helper，React memo 消费者只保存该 helper 的返回值。
+  const helpers = nodes(ast, node => {
+    if (!isFunctionNode(node) || node.body?.type !== "BlockStatement" ||
+        node.body.body.length !== 1) return false;
+    const [statement] = node.body.body;
+    if (statement.type !== "ReturnStatement") return false;
+    const expression = exactAuthPair(statement.argument, source, "||", "===");
+    return expression != null && node.params.length === 1 &&
+      node.params[0]?.type === "Identifier" && expression === node.params[0].name
+      ? true : false;
+  }).map((fn) => ({
+    fn,
+    name: fn.id?.type === "Identifier" ? fn.id.name : null,
+    authExpression: exactAuthPair(fn.body.body[0].argument, source, "||", "==="),
+  })).filter(item => item.name != null);
+
+  for (const helper of helpers) {
+    for (const fn of nodes(ast, isFunctionNode)) {
+      if (fn === helper.fn) continue;
+      const fnSource = source.slice(fn.start, fn.end);
+      if (!["serviceTierAccess", "isLoading", "authMethod", helper.name]
+        .every((value) => fnSource.includes(value))) continue;
+
+      const directBindings = nodes(fn, node => {
+        if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" &&
+            node.init?.type === "CallExpression" &&
+            node.init.callee?.type === "Identifier" &&
+            node.init.callee.name === helper.name) return true;
+        return node.type === "AssignmentExpression" && node.operator === "=" &&
+          node.left?.type === "Identifier" &&
+          node.right?.type === "CallExpression" &&
+          node.right.callee?.type === "Identifier" &&
+          node.right.callee.name === helper.name;
+      }, { skipNestedFunctions: true });
+      if (directBindings.length !== 1) continue;
+      const aliases = new Set([
+        directBindings[0].type === "VariableDeclarator"
+          ? directBindings[0].id.name : directBindings[0].left.name,
+      ]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const node of nodes(fn, item =>
+          item.type === "VariableDeclarator" || item.type === "AssignmentExpression",
+        { skipNestedFunctions: true })) {
+          const target = node.type === "VariableDeclarator" ? node.id : node.left;
+          const value = node.type === "VariableDeclarator" ? node.init : node.right;
+          if (target?.type === "Identifier" && value?.type === "Identifier" &&
+              aliases.has(value.name) && !aliases.has(target.name)) {
+            aliases.add(target.name);
+            changed = true;
+          }
+        }
+      }
+
+      const pendingTerms = nodes(fn, node =>
+        node.type === "LogicalExpression" && node.operator === "&&" &&
+        node.left?.type === "Identifier" && aliases.has(node.left.name) &&
+        node.right?.type === "Identifier", { skipNestedFunctions: true });
+      const accessConditions = nodes(fn, node => {
+        if (node.type !== "ConditionalExpression" || literal(node.alternate) !== null ||
+            node.consequent?.type !== "CallExpression") return false;
+        const identifiers = nodes(node.test, item => item.type === "Identifier")
+          .map(item => item.name);
+        return identifiers.some(name => aliases.has(name)) &&
+          nodes(node.test, item => item.type === "BinaryExpression" &&
+            item.operator === "!=" &&
+            (literal(item.left) === null || literal(item.right) === null)).length === 1;
+      }, { skipNestedFunctions: true });
+      if (pendingTerms.length !== 1 || accessConditions.length !== 1) continue;
+      helperCandidates.push({
+        auth: helper.fn.body.body[0].argument,
+        authExpression: helper.authExpression,
+        gate: pendingTerms[0].left.name,
+        pending: pendingTerms[0],
+        access: accessConditions[0],
+      });
+    }
+  }
+
+  const candidates = [...inlineCandidates, ...helperCandidates];
   if (candidates.length !== 1) {
     throw new Error(`serviceTierAccess 设置门槛数量异常（${candidates.length}）`);
   }
@@ -201,15 +289,15 @@ function patchSource(source) {
     const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
     const settings = findSettingsTarget(ast, source);
     const request = findRequestTarget(ast, source);
-    const originalAuth = source.slice(settings.authDeclaration.init.start, settings.authDeclaration.init.end);
+    const originalAuth = source.slice(settings.auth.start, settings.auth.end);
     const originalPending = source.slice(settings.pending.start, settings.pending.end);
     const originalAccess = source.slice(settings.access.start, settings.access.end);
     const edits = [
       {
         id: "service_tier_settings_auth",
-        start: settings.authDeclaration.init.start,
-        end: settings.authDeclaration.init.end,
-        replacement: `${settings.authExpression}===\`apikey\`?${SETTINGS_AUTH_MARKER}\`apikey\`:(${originalAuth})`,
+        start: settings.auth.start,
+        end: settings.auth.end,
+        replacement: `(${settings.authExpression})===\`apikey\`?${SETTINGS_AUTH_MARKER}\`apikey\`:(${originalAuth})`,
       },
       {
         id: "service_tier_settings_pending",
@@ -261,8 +349,8 @@ function patchRspackSource(source, role) {
   if (role === "settings") {
     const target = findSettingsTarget(ast, source);
     const text = node => source.slice(node.start, node.end);
-    edits.push({ start: target.authDeclaration.init.start, end: target.authDeclaration.init.end,
-      replacement: `${target.authExpression}===\`apikey\`?${SETTINGS_AUTH_MARKER}\`apikey\`:(${text(target.authDeclaration.init)})` },
+    edits.push({ start: target.auth.start, end: target.auth.end,
+      replacement: `(${target.authExpression})===\`apikey\`?${SETTINGS_AUTH_MARKER}\`apikey\`:(${text(target.auth)})` },
     { start: target.pending.start, end: target.pending.end,
       replacement: `${target.gate}!==\`apikey\`&&(${text(target.pending)})` },
     { start: target.access.start, end: target.access.end,
@@ -293,10 +381,25 @@ function rspackRequestTargets(directory, consumers) {
 
   // 新版将认证和 requirements 查询移到单独导出的 helper。沿请求模块的真实依赖定位。
   const dependencies = consumers.map((consumer) => {
-    const matches = moduleImports(consumer).filter(({ local }) =>
-      consumer.source.includes(`await (0,${local}.q)(`) || consumer.source.includes(`await(0,${local}.q)(`));
+    const imports = moduleImports(consumer);
+    const importedIds = new Map(imports.map(({ local, id }) => [local, id]));
+    const ast = parse(consumer.source, {
+      ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true,
+    });
+    const matches = [...new Set(nodes(ast, node => {
+      if (node.type !== "AwaitExpression" || node.argument?.type !== "CallExpression") return false;
+      let callee = node.argument.callee;
+      if (callee?.type === "SequenceExpression") callee = callee.expressions.at(-1);
+      return callee?.type === "MemberExpression" && !callee.computed &&
+        callee.property?.type === "Identifier" && callee.property.name === "q" &&
+        callee.object?.type === "Identifier" && importedIds.has(callee.object.name);
+    }).map((node) => {
+      let callee = node.argument.callee;
+      if (callee?.type === "SequenceExpression") callee = callee.expressions.at(-1);
+      return callee.object.name;
+    }))];
     if (matches.length !== 1) throw new Error("service tier request 权限 helper 导入不唯一");
-    return matches[0].id;
+    return importedIds.get(matches[0]);
   });
   if (new Set(dependencies).size !== 1) throw new Error("service tier request 权限 helper 副本不一致");
   const helpers = findFrontendModules(directory, { all: ["query.setData", "personalAccessToken", "amazonBedrock"] })

@@ -15,6 +15,8 @@ const { relPath, SRC_DIR } = require("./patch-util");
 
 const MARKER = "/* CodexRebuildMcpStatusRefresh */";
 const REFRESH_DELAY_MS = 250;
+const REFRESH_TIMER_VAR = "__codexMcpRefreshTimer";
+const REFRESH_HELPER = "__codexMcpRefresh";
 const PLATFORMS = ["mac-arm64", "mac-x64", "win"];
 
 function propertyName(member) {
@@ -33,11 +35,14 @@ function objectProperty(object, name) {
     : undefined;
 }
 
-function targetCase(ast) {
+function targetCase(ast, source) {
   const matches = [];
   walk(ast, (node) => {
     if (node.type === "SwitchCase" && staticValue(node.test) === "mcpServer/startupStatus/updated" &&
-        node.consequent[0]?.type === "ExpressionStatement") {
+        (node.consequent[0]?.type === "ExpressionStatement" ||
+          (node.consequent[0]?.type === "BlockStatement" &&
+            (source.slice(node.start, node.end).includes("mention-discovery") ||
+              source.slice(node.start, node.end).includes(`${REFRESH_HELPER}()`))))) {
       matches.push(node);
     }
   });
@@ -45,6 +50,9 @@ function targetCase(ast) {
     throw new Error(`MCP 启动状态刷新分支数量异常（${matches.length}）`);
   }
   const branch = matches[0];
+  if (branch.consequent.length === 1 && branch.consequent[0].type === "BlockStatement") {
+    return branch;
+  }
   if (branch.consequent.length !== 2 || branch.consequent[1].type !== "BreakStatement") {
     throw new Error("MCP 启动状态刷新分支结构异常");
   }
@@ -224,17 +232,31 @@ function count(source, value) {
 function validatePatchedSource(source) {
   if (count(source, MARKER) !== 1) throw new Error(`${MARKER} 数量异常`);
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
-  const branch = targetCase(ast);
+  const branch = targetCase(ast, source);
   const branchText = source.slice(branch.start, branch.end);
-  if (!branchText.includes(MARKER) || !branchText.includes(`},${REFRESH_DELAY_MS})`)) {
+  const blockBranch = branch.consequent[0].type === "BlockStatement";
+  const refreshText = blockBranch
+    ? (() => {
+      const helper = nodes(ast, node => node.type === "VariableDeclarator" &&
+        node.id?.type === "Identifier" && node.id.name === REFRESH_HELPER &&
+        node.init?.type === "ArrowFunctionExpression");
+      if (helper.length !== 1) throw new Error("MCP 共享刷新 helper 数量异常");
+      return source.slice(helper[0].init.start, helper[0].init.end);
+    })()
+    : branchText;
+  if (!refreshText.includes(MARKER) || !refreshText.includes(`},${REFRESH_DELAY_MS})`)) {
     throw new Error("MCP 刷新合并标记或时间窗口缺失");
   }
-  if (!branchText.includes("toolsAndAuthOnly") || !branchText.includes("mention-discovery") ||
-      !branchText.includes("refetchType:`none`") || !branchText.includes("===`full`")) {
+  if (!refreshText.includes("toolsAndAuthOnly") || !refreshText.includes("mention-discovery") ||
+      !refreshText.includes("refetchType:`none`") || !refreshText.includes("===`full`")) {
     throw new Error("MCP 轻量刷新或 Full stale 规则缺失");
   }
+  if (blockBranch && count(branchText, `${REFRESH_HELPER}()`) < 1) {
+    throw new Error("MCP 块状通知未调用共享刷新 helper");
+  }
   const calls = [];
-  walk(branch, (node) => {
+  const callRoot = blockBranch ? ast : branch;
+  walk(callRoot, (node) => {
     if (node.type === "CallExpression" && propertyName(node.callee) === "invalidateQueries") calls.push(node);
   });
   const staleOnly = calls.filter((call) => {
@@ -259,7 +281,7 @@ function patchSource(source) {
   }
   try {
     const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
-    const branch = targetCase(ast);
+    const branch = targetCase(ast, source);
     const shape = analyzeOriginal(source, branch, ast);
     if (shape.pending && source.includes("__codexMcpThreadReadyPending")) {
       throw new Error("MCP thread-ready pending binding 已存在但缺少补丁标记");
@@ -334,6 +356,281 @@ function rspackBinding(owner, name) {
     throw new Error(`Rspack MCP 通知绑定缺失或不唯一：${name}（${matches.length}）`);
   }
   return matches[0];
+}
+
+function booleanValue(node) {
+  if (node?.type === "Literal" && typeof node.value === "boolean") return node.value;
+  if (node?.type === "UnaryExpression" && node.operator === "!" && node.argument?.type === "Literal") {
+    if (node.argument.value === 0) return true;
+    if (node.argument.value === 1) return false;
+  }
+  return undefined;
+}
+
+function verifyRspackRefreshHelper(source, owner, name, queryClient) {
+  const declaration = rspackBinding(owner, name);
+  const helper = declaration.init;
+  if (helper?.type !== "ArrowFunctionExpression" || helper.params.length !== 1 ||
+      helper.params[0].type !== "Identifier") {
+    throw new Error("Rspack MCP 刷新 helper 结构异常");
+  }
+  const body = helper.body.type === "BlockStatement" && helper.body.body.length === 1 &&
+    helper.body.body[0].type === "ExpressionStatement"
+    ? helper.body.body[0].expression : helper.body;
+  if (body?.type !== "CallExpression" || body.arguments.length !== 3 ||
+      source.slice(body.arguments[0].start, body.arguments[0].end) !== queryClient ||
+      booleanValue(objectProperty(body.arguments[2], "cancelRefetch")?.value) !== false) {
+    throw new Error("Rspack MCP 刷新 helper 参数结构异常");
+  }
+  const queryKey = objectProperty(body.arguments[1], "queryKey")?.value;
+  if (queryKey?.type !== "Identifier" || queryKey.name !== helper.params[0].name) {
+    throw new Error("Rspack MCP 刷新 helper queryKey 结构异常");
+  }
+}
+
+function patchRspackBlockSource(source, ast, branch, block) {
+  const text = node => source.slice(node.start, node.end);
+  const compare = (node, operator, value, identifier) => node?.type === "BinaryExpression" &&
+    node.operator === operator &&
+    ((staticValue(node.left) === value && node.right?.type === "Identifier" &&
+      node.right.name === identifier) ||
+      (staticValue(node.right) === value && node.left?.type === "Identifier" &&
+        node.left.name === identifier));
+  const statements = block.body;
+  if (statements.length !== 6) throw new Error("Rspack MCP 块状通知语句数量异常");
+
+  if (statements[0].type !== "ExpressionStatement" ||
+      !text(statements[0].expression).includes(".params") ||
+      !text(statements[0].expression).includes("?.")) {
+    throw new Error("Rspack MCP 块状认证前置 hook 结构异常");
+  }
+  const hookText = text(statements[0].expression);
+
+  const paramsDeclaration = statements[1];
+  const paramsPattern = paramsDeclaration.type === "VariableDeclaration" &&
+    paramsDeclaration.declarations.length === 1 ? paramsDeclaration.declarations[0] : null;
+  if (paramsPattern?.id.type !== "ObjectPattern" || paramsPattern.init?.type !== "MemberExpression" ||
+      paramsPattern.init.computed || propertyName(paramsPattern.init) !== "params" ||
+      paramsPattern.init.object?.type !== "Identifier") {
+    throw new Error("Rspack MCP 块状通知参数解构结构异常");
+  }
+  const fields = {};
+  for (const property of paramsPattern.id.properties) {
+    if (property.type !== "Property" || property.computed || property.key?.type !== "Identifier" ||
+        property.value?.type !== "Identifier") {
+      throw new Error("Rspack MCP 块状通知字段结构异常");
+    }
+    fields[property.key.name] = property.value.name;
+  }
+  if (Object.keys(fields).sort().join(",") !== "name,status,threadId") {
+    throw new Error("Rspack MCP 块状通知字段集合异常");
+  }
+
+  const starting = statements[2];
+  if (starting.type !== "IfStatement" || !compare(starting.test, "===", "starting", fields.status) ||
+      starting.consequent?.type !== "BreakStatement" || starting.alternate != null) {
+    throw new Error("Rspack MCP 块状 starting 分支结构异常");
+  }
+
+  const globalBranch = statements[3];
+  if (globalBranch.type !== "IfStatement" || !compare(globalBranch.test, "==", null, fields.threadId) ||
+      globalBranch.alternate != null || globalBranch.consequent?.type !== "BlockStatement" ||
+      globalBranch.consequent.body.length !== 2) {
+    throw new Error("Rspack MCP 块状 global 分支结构异常");
+  }
+  const globalBody = globalBranch.consequent.body;
+  const globalSequence = globalBody[0].type === "ExpressionStatement" ? globalBody[0].expression : null;
+  const globalReady = globalSequence?.type === "SequenceExpression" &&
+    globalSequence.expressions.length === 2 ? globalSequence.expressions[0] : null;
+  const blanket = globalSequence?.type === "SequenceExpression" &&
+    globalSequence.expressions.length === 2 ? globalSequence.expressions[1] : null;
+  if (globalReady?.type !== "LogicalExpression" || globalReady.operator !== "&&" ||
+      !compare(globalReady.left, "===", "ready", fields.status) ||
+      globalReady.right?.type !== "CallExpression" || globalReady.right.callee?.type !== "Identifier") {
+    throw new Error("Rspack MCP 块状 global ready inventory 结构异常");
+  }
+  if (blanket?.type !== "CallExpression" || blanket.callee?.type !== "Identifier" ||
+      blanket.arguments.length !== 1 || blanket.arguments[0]?.type !== "Identifier" ||
+      globalBody[1].type !== "BreakStatement") {
+    throw new Error("Rspack MCP 块状 global Full 刷新结构异常");
+  }
+  const refreshName = blanket.callee.name;
+  const base = blanket.arguments[0].name;
+
+  const main = statements[4].type === "ExpressionStatement" ? statements[4].expression : null;
+  if (main?.type !== "SequenceExpression" || main.expressions.length !== 3) {
+    throw new Error("Rspack MCP 块状通知主表达式结构异常");
+  }
+  const readyLogical = main.expressions[0];
+  if (readyLogical?.type !== "LogicalExpression" || readyLogical.operator !== "&&" ||
+      !compare(readyLogical.left, "===", "ready", fields.status) ||
+      readyLogical.right?.type !== "SequenceExpression" || readyLogical.right.expressions.length !== 2) {
+    throw new Error("Rspack MCP 块状 ready 分支结构异常");
+  }
+  const [accumulation, timerLogical] = readyLogical.right.expressions;
+  if (accumulation.type !== "AssignmentExpression" || accumulation.operator !== "=" ||
+      accumulation.left?.type !== "Identifier" || accumulation.right?.type !== "LogicalExpression" ||
+      accumulation.right.operator !== "||" || accumulation.right.left?.type !== "Identifier" ||
+      accumulation.right.left.name !== accumulation.left.name) {
+    throw new Error("Rspack MCP 块状 inventory 累积结构异常");
+  }
+  if (timerLogical.type !== "LogicalExpression" || timerLogical.operator !== "&&" ||
+      timerLogical.left?.type !== "BinaryExpression" || timerLogical.left.operator !== "==" ||
+      timerLogical.left.left?.type !== "Literal" || timerLogical.left.left.value !== null ||
+      timerLogical.left.right?.type !== "Identifier" ||
+      timerLogical.right?.type !== "AssignmentExpression" || timerLogical.right.operator !== "=" ||
+      timerLogical.right.left?.type !== "Identifier" ||
+      timerLogical.right.left.name !== timerLogical.left.right.name ||
+      timerLogical.right.right?.type !== "CallExpression" ||
+      timerLogical.right.right.callee?.type !== "Identifier" ||
+      timerLogical.right.right.callee.name !== "setTimeout" ||
+      timerLogical.right.right.arguments.length !== 2 ||
+      staticValue(timerLogical.right.right.arguments[1]) !== 0) {
+    throw new Error("Rspack MCP 块状 ready 计时器结构异常");
+  }
+  const readyTimer = timerLogical.right.left.name;
+  const zeroCallback = timerLogical.right.right.arguments[0];
+  if (zeroCallback?.type !== "ArrowFunctionExpression" || zeroCallback.body?.type !== "BlockStatement" ||
+      zeroCallback.body.body.length !== 1 || zeroCallback.body.body[0].type !== "ExpressionStatement" ||
+      zeroCallback.body.body[0].expression.type !== "SequenceExpression" ||
+      zeroCallback.body.body[0].expression.expressions.length !== 2) {
+    throw new Error("Rspack MCP 块状 ready 回调结构异常");
+  }
+  const [timerClear, zeroGuard] = zeroCallback.body.body[0].expression.expressions;
+  if (timerClear.type !== "AssignmentExpression" || timerClear.operator !== "=" ||
+      timerClear.left?.name !== readyTimer ||
+      timerClear.right?.type !== "UnaryExpression" || timerClear.right.operator !== "void" ||
+      staticValue(timerClear.right.argument) !== 0) {
+    throw new Error("Rspack MCP 块状 ready 计时器清理结构异常");
+  }
+  const zeroWork = zeroGuard?.type === "LogicalExpression" && zeroGuard.operator === "&&"
+    ? zeroGuard.right : null;
+  if (zeroGuard?.left?.type !== "CallExpression" || zeroGuard.left.callee?.type !== "Identifier" ||
+      zeroGuard.left.arguments.length !== 0 || zeroWork?.type !== "SequenceExpression" ||
+      zeroWork.expressions.length !== 2) {
+    throw new Error("Rspack MCP 块状 ready 回调守卫结构异常");
+  }
+  const inventoryTrigger = zeroWork.expressions[0];
+  const mentionCall = zeroWork.expressions[1];
+  let inventoryTriggerCall = null;
+  if (inventoryTrigger.type === "CallExpression" && inventoryTrigger.callee?.type === "Identifier") {
+    inventoryTriggerCall = inventoryTrigger;
+  } else if (inventoryTrigger.type === "LogicalExpression" && inventoryTrigger.operator === "&&" &&
+      inventoryTrigger.right?.type === "CallExpression" &&
+      inventoryTrigger.right.callee?.type === "Identifier") {
+    inventoryTriggerCall = inventoryTrigger.right;
+  }
+  if (!inventoryTriggerCall || inventoryTriggerCall.arguments.length !== 0) {
+    throw new Error("Rspack MCP 块状 inventory 触发结构异常");
+  }
+  if (mentionCall.type !== "CallExpression" || mentionCall.callee?.type !== "Identifier" ||
+      mentionCall.callee.name !== refreshName || mentionCall.arguments.length !== 1 ||
+      mentionCall.arguments[0].type !== "ArrayExpression" ||
+      mentionCall.arguments[0].elements.length !== 2 ||
+      mentionCall.arguments[0].elements[0]?.type !== "SpreadElement" ||
+      mentionCall.arguments[0].elements[0].argument?.type !== "Identifier" ||
+      mentionCall.arguments[0].elements[0].argument.name !== base ||
+      staticValue(mentionCall.arguments[0].elements[1]) !== "mention-discovery") {
+    throw new Error("Rspack MCP 块状 mention 刷新调用结构异常");
+  }
+
+  const threadAdd = main.expressions[1];
+  if (threadAdd.type !== "CallExpression" || threadAdd.callee?.type !== "MemberExpression" ||
+      propertyName(threadAdd.callee) !== "add" || threadAdd.arguments.length !== 1 ||
+      threadAdd.arguments[0]?.type !== "Identifier" ||
+      threadAdd.arguments[0].name !== fields.threadId) {
+    throw new Error("Rspack MCP 块状 thread 累积结构异常");
+  }
+  const threadLogical = main.expressions[2];
+  if (threadLogical?.type !== "LogicalExpression" || threadLogical.operator !== "&&" ||
+      threadLogical.left?.type !== "BinaryExpression" || threadLogical.left.operator !== "==" ||
+      threadLogical.left.left?.type !== "Literal" || threadLogical.left.left.value !== null ||
+      threadLogical.left.right?.type !== "Identifier" ||
+      threadLogical.right?.type !== "AssignmentExpression" || threadLogical.right.operator !== "=" ||
+      threadLogical.right.left?.type !== "Identifier" ||
+      threadLogical.right.left.name !== threadLogical.left.right.name ||
+      threadLogical.right.right?.type !== "CallExpression" ||
+      threadLogical.right.right.callee?.name !== "setTimeout" ||
+      threadLogical.right.right.arguments.length !== 2 ||
+      staticValue(threadLogical.right.right.arguments[1]) !== 0) {
+    throw new Error("Rspack MCP 块状 thread 刷新计时器结构异常");
+  }
+  const threadCallback = threadLogical.right.right.arguments[0];
+  if (threadCallback?.type !== "ArrowFunctionExpression" ||
+      threadCallback.body?.type !== "BlockStatement") {
+    throw new Error("Rspack MCP 块状 thread 回调结构异常");
+  }
+  const threadInvalidations = nodes(threadCallback.body, node => node.type === "CallExpression" &&
+    propertyName(node.callee) === "invalidateQueries");
+  if (threadInvalidations.length !== 1) {
+    throw new Error("Rspack MCP 块状 thread 失效调用结构异常");
+  }
+  const threadInvalidation = threadInvalidations[0];
+  const threadOptions = threadInvalidation.arguments[0];
+  const threadKey = objectProperty(threadOptions, "queryKey")?.value;
+  if (threadOptions?.type !== "ObjectExpression" || threadKey?.type !== "ArrayExpression" ||
+      threadKey.elements.length !== 2 || threadKey.elements[0]?.type !== "SpreadElement" ||
+      threadKey.elements[0].argument?.type !== "Identifier" ||
+      threadKey.elements[0].argument.name !== base ||
+      staticValue(threadKey.elements[1]) !== "thread") {
+    throw new Error("Rspack MCP 块状 thread queryKey 结构异常");
+  }
+  const queryClient = text(threadInvalidation.callee.object);
+  if (!/^[A-Za-z_$][\w$]*\.queryClient$/.test(queryClient)) {
+    throw new Error("Rspack MCP 块状 queryClient 结构异常");
+  }
+
+  const owner = rspackOwner(ast, branch);
+  const baseDeclaration = rspackBinding(owner, base);
+  if (baseDeclaration.init?.type !== "ArrayExpression" || baseDeclaration.init.elements.length !== 2 ||
+      baseDeclaration.init.elements[0]?.type !== "SpreadElement" ||
+      baseDeclaration.init.elements[1]?.type !== "Identifier" ||
+      baseDeclaration.init.elements[1].name !== owner.params[1]?.name) {
+    throw new Error("Rspack MCP 块状基础 queryKey 结构异常");
+  }
+  verifyRspackRefreshHelper(source, owner, refreshName, queryClient);
+  verifyRspackInventory(source, owner, inventoryTriggerCall, globalReady);
+  rspackBinding(owner, readyTimer);
+  rspackBinding(owner, threadLogical.right.left.name);
+  if (source.includes(REFRESH_TIMER_VAR) || source.includes(REFRESH_HELPER)) {
+    throw new Error("Rspack MCP 刷新计时器已存在但缺少补丁标记");
+  }
+
+  const guardText = text(zeroGuard.left);
+  const toolsCall = `${refreshName}([...${base},\`toolsAndAuthOnly\`])`;
+  const mentionText = text(mentionCall);
+  const fullStale = `${queryClient}.invalidateQueries({queryKey:[...${base}],predicate:({queryKey:e})=>e.length===${base}.length+1&&e[${base}.length]===\`full\`,refetchType:\`none\`})${MARKER}`;
+  const helper = `${REFRESH_HELPER}=()=>{${REFRESH_TIMER_VAR}??=setTimeout(()=>{${REFRESH_TIMER_VAR}=void 0;${guardText}&&(${toolsCall},${mentionText},${fullStale})},${REFRESH_DELAY_MS})}`;
+  const scheduleCall = `${REFRESH_HELPER}()`;
+
+  const edits = [
+    { start: owner.body.start + 1, end: owner.body.start + 1, replacement: `let ${REFRESH_TIMER_VAR},${helper};` },
+    { start: zeroWork.start, end: zeroWork.end, replacement: text(inventoryTrigger) },
+    { start: readyLogical.right.end, end: readyLogical.right.end, replacement: `,${scheduleCall}` },
+    { start: blanket.start, end: blanket.end, replacement: scheduleCall },
+  ].sort((left, right) => right.start - left.start);
+  let next = source;
+  for (const edit of edits) next = next.slice(0, edit.start) + edit.replacement + next.slice(edit.end);
+  for (const [name, preserved] of [
+    ["认证前置 hook", hookText],
+    ["inventory 累积", text(accumulation)],
+    ["inventory 触发", text(inventoryTrigger)],
+    ["global inventory", text(globalReady.right)],
+    ["thread 范围刷新", text(threadInvalidation)],
+  ]) {
+    if (!next.includes(preserved)) {
+      throw new Error(`Rspack MCP 块状通知保留逻辑缺失：${name}（${preserved.slice(0, 160)}）`);
+    }
+  }
+  const patchedAst = parse(next, { ecmaVersion: "latest", sourceType: "module" });
+  const patchedBranch = targetCase(patchedAst, next);
+  const immediateBlanket = nodes(patchedBranch, node => node.type === "CallExpression" &&
+    node.callee?.type === "Identifier" && node.callee.name === refreshName &&
+    node.arguments.length === 1 && node.arguments[0]?.type === "Identifier" &&
+    node.arguments[0].name === base);
+  if (immediateBlanket.length) throw new Error("Rspack MCP 原始 Full 立即刷新仍存在");
+  validatePatchedSource(next);
+  return { status: "patched", source: next };
 }
 
 function patchRspackThreePartSource(source, ast, branch, sequence) {
@@ -492,8 +789,11 @@ function patchRspackThreePartSource(source, ast, branch, sequence) {
 function patchRspackSource(source) {
   if (source.includes(MARKER)) { validatePatchedSource(source); return { status: "already-patched", source }; }
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
-  const branch = targetCase(ast);
-  const sequence = branch.consequent[0].expression;
+  const branch = targetCase(ast, source);
+  const first = branch.consequent[0];
+  if (first.type === "BlockStatement") return patchRspackBlockSource(source, ast, branch, first);
+  if (first.type !== "ExpressionStatement") throw new Error("Rspack MCP 通知分支结构漂移");
+  const sequence = first.expression;
   if (sequence.type !== "SequenceExpression") throw new Error("Rspack MCP 通知表达式漂移");
   if (sequence.expressions.length === 3) return patchRspackThreePartSource(source, ast, branch, sequence);
   if (sequence.expressions.length !== 2) throw new Error("Rspack MCP 通知表达式漂移");
@@ -535,7 +835,7 @@ function patchRspackSource(source) {
 
 function patchRspack(directory, check) {
   const targets = findFrontendModules(directory, { all: ["mcpServer/startupStatus/updated", "mention-discovery", "toolsAndAuthOnly"],
-    test: source => { try { targetCase(parse(source, { ecmaVersion: "latest", sourceType: "module" })); return true; } catch { return false; } } });
+    test: source => { try { targetCase(parse(source, { ecmaVersion: "latest", sourceType: "module" }), source); return true; } catch { return false; } } });
   if (!targets.length || new Set(targets.map(target => target.id)).size !== 1) throw new Error("Rspack MCP 状态模块不唯一");
   const plans = targets.map(target => ({ target, result: patchRspackSource(target.source) }));
   for (const { target, result } of plans) if (!check && result.status === "patched") fs.writeFileSync(target.file, replaceFrontendModule(target, result.source), "utf8");

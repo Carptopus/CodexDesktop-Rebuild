@@ -40,7 +40,9 @@ function formatReset(resetAt, now, intl) {
   }, { minutes });
 }
 
-export function renderSidebarUsage({ compact, auth, usage, intl, jsx }) {
+export function renderSidebarUsage({ compact, auth, usage, intl, jsx,
+  tooltip, tooltipProps, buttonType, buttonProps, tooltipNow, onTooltipOpen,
+  fallback, hidden, ...triggerProps }) {
   const zh = intl.locale.toLowerCase().startsWith("zh");
   const label = zh ? "剩余额度" : "Usage remaining";
   const valid = !auth.isLoading && !auth.authLoading && !auth.accountLoading &&
@@ -66,10 +68,12 @@ export function renderSidebarUsage({ compact, auth, usage, intl, jsx }) {
     return `${period}: ${left}%${reset ? `${zh ? "，" : " · "}${reset}` : ""}`;
   }).join("\n") : unavailable;
   const size = compact ? 32 : 24;
-  return jsx.jsxs("span", {
-    "data-codex-sidebar-usage": true, role: "img", "aria-label": `${label}: ${percent}`, title: usageTitle(Date.now()),
+  const ring = jsx.jsxs("span", {
+    "data-codex-sidebar-usage": true, role: "img", "aria-label": `${label}: ${percent}`,
+    ...(!tooltip ? { title: usageTitle(Date.now()),
     // 共享额度状态未变化时也要按悬停时刻计算倒计时。
-    onMouseEnter: ({ currentTarget }) => { currentTarget.title = usageTitle(Date.now()); },
+      onMouseEnter: ({ currentTarget }) => { currentTarget.title = usageTitle(Date.now()); },
+    } : {}),
     style: { display: "inline-flex", width: size, height: size, flexShrink: 0, alignItems: "center", justifyContent: "center", color: "var(--color-text)", lineHeight: 0 },
     children: [jsx.jsxs("svg", {
       width: size, height: size, viewBox: "0 0 36 36", "aria-hidden": true, "data-no-autosize": true,
@@ -87,5 +91,20 @@ export function renderSidebarUsage({ compact, auth, usage, intl, jsx }) {
         children: displayValue,
       })],
     })],
+  });
+  if (!tooltip) return ring;
+  // 菜单 Slot 注入事件和 ref；保持 child 优先，不能让其默认 disabled 覆盖 Tooltip。
+  return jsx.jsx(tooltip, {
+    ...triggerProps, ...tooltipProps, requiresFocus: false, openDelay: 100,
+    content: jsx.jsx("span", {
+      style: { whiteSpace: "pre-line", fontVariantNumeric: "tabular-nums" },
+      children: usageTitle(tooltipNow),
+    }),
+    onOpenChange: open => {
+      if (open) onTooltipOpen(Date.now());
+      tooltipProps.onOpenChange?.(open);
+      triggerProps.onOpenChange?.(open);
+    },
+    children: jsx.jsx(buttonType, { ...buttonProps, children: ring }),
   });
 }

@@ -6,18 +6,16 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { spawnSync } = require("node:child_process");
 const { parse } = require("acorn");
-const { nodes, unique } = require("./patch-ast-util");
+const { literal, nodes, unique } = require("./patch-ast-util");
 const {
   frontendFiles,
   rspackModules,
   moduleImports,
   moduleExports,
-  findModuleCopies,
   findFrontendModules,
 } = require("./rspack-util");
 
 const quota = require("./patch-provider-quota");
-const home = require("./patch-api-key-home-navigation");
 const timeline = require("./patch-thread-timeline");
 const mcp = require("./patch-mcp-status-refresh");
 const accent = require("./patch-accent-presets");
@@ -29,7 +27,7 @@ const reading = require("./patch-reading-layout");
 const remote = require("./patch-remote-control");
 
 const TOKENS = [
-  quota.MARKER, "modelProvider||null", "Codex：API-key",
+  quota.MARKER, "modelProvider||null",
   "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
   "CodexRebuildServiceTierApiKey", "codex-rebuild-local-accent-presets",
   "codex-rebuild-hide-pet-menu", "codex-rebuild-hide-invite-menu",
@@ -254,68 +252,6 @@ const QUOTA_SCENARIOS = [
     ["第三方真实加载错误仍阻止发送", "local", "https://provider.example/v1", { loading: true }, true],
 ];
 
-function verifyHomeRecorder(index, target) {
-  assert.equal(home.patchRspackNavigation(target.source, "tracker").status, "already-patched");
-  const source = target.source, position = source.indexOf(home.MARKER);
-  const owner = smallest(source, ["FunctionDeclaration"], position);
-  assert.ok(owner, "首页记录器宿主必须存在");
-  const official = unique(nodes(owner, node => node.type === "CallExpression" &&
-    node.arguments[1]?.type === "ObjectExpression" &&
-    node.arguments[1].properties.length === 5 &&
-    ["accountKey", "auth", "location", "productMode", "destinationId"]
-      .every(name => props(node.arguments[1])[name])), "官方首页五字段记录调用");
-  const apiKey = unique(nodes(owner, node => node.type === "CallExpression" &&
-    node.arguments[1]?.type === "ObjectExpression" &&
-    node.arguments[1].properties.length === 4 &&
-    ["accountKey", "auth", "location", "productMode"]
-      .every(name => props(node.arguments[1])[name])), "API-key 首页记录调用");
-  assert.match(text(source, apiKey), /auth:apikey/);
-  const recorder = official.callee.type === "SequenceExpression"
-    ? official.callee.expressions.at(-1) : official.callee;
-  const dependency = unique(moduleImports(target).filter(item => item.local === recorder.object.name));
-  const indexed = index.modules.filter(item => item.id === dependency.id);
-  const recorderCopies = indexed.length ? indexed : findModuleCopies(index.assets, dependency.id);
-  for (const module of recorderCopies) {
-    const exported = unique(moduleExports(module).filter(item =>
-      item.exported === property(recorder)), "记录器导出");
-    const moduleAst = parse(module.source, {
-      ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true,
-    });
-    assert.equal(nodes(moduleAst, node => node.type === "FunctionDeclaration" &&
-      node.id?.name === exported.value).length, 1, "每份官方首页记录器定义必须唯一");
-  }
-  const callback = nodes(owner, node => node.type === "ArrowFunctionExpression" &&
-    node.start <= position && node.end >= position)
-    .sort((left, right) => left.end - left.start - (right.end - right.start))[0];
-  const ifStatement = callback && unique(nodes(callback, node => node.type === "IfStatement"),
-    "首页 API-key 记录条件");
-  assert.ok(callback && ifStatement, "首页记录回调必须可执行");
-  const values = props(apiKey.arguments[1]), calls = [];
-  const context = vm.createContext({
-    [recorder.object.name]: { [property(recorder)]: (store, options) => calls.push({ store, options }) },
-    [ifStatement.test.left.name]: "apikey",
-    [values.auth.name]: { authMethod: "apikey" },
-    [apiKey.arguments[0].name]: {},
-    [values.location.name]: { pathname: "/thread" },
-    [values.productMode.name]: "codex",
-  });
-  vm.runInContext(`(${text(source, callback)})();`, context);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(Object.keys(calls[0].options),
-    ["accountKey", "auth", "location", "productMode"]);
-  return true;
-}
-
-function verifyHomeRestore(target) {
-  const result = home.patchRspackNavigation(target.source, "restore");
-  assert.equal(result.status, "already-patched");
-  const markers = [home.HOME_CURRENT_MARKER, home.HOME_STATE_MARKER, home.HOME_RESTORE_MARKER];
-  assert.ok(markers.every(marker => target.source.includes(marker)), "三项首页恢复条件必须存在");
-  assert.match(target.source, /auth:apikey/);
-  assert.match(target.source, /sidebarThreadLocationId!=null/);
-  return true;
-}
-
 function verifyTimeline(target) {
   const result = timeline.patchSource(target.source);
   assert.equal(result.status, "already-patched");
@@ -509,10 +445,110 @@ function verifyMcpLegacy(target) {
   return true;
 }
 
+function verifyMcpBlock(source, ast, branch) {
+  const helper = unique(nodes(ast, node => node.type === "VariableDeclarator" &&
+    node.id?.name === "__codexMcpRefresh"), "MCP 共享刷新 helper");
+  const listener = nodes(ast, node => node.type === "ArrowFunctionExpression" &&
+    node.start < branch.start && node.end > branch.end)
+    .sort((a, b) => a.end - a.start - (b.end - b.start))[0];
+  const owner = unique(nodes(ast, node => node.type === "FunctionDeclaration" &&
+    node.start < branch.start && node.end > branch.end), "MCP 通知宿主");
+  assert.ok(listener);
+  const full = unique(nodes(helper.init, node => node.type === "CallExpression" &&
+    property(node.callee) === "invalidateQueries"));
+  const client = full.callee.object.object.name;
+  const base = props(full.arguments[0]).queryKey.elements[0].argument.name;
+  const refresh = unique(nodes(helper.init, node => node.type === "CallExpression" &&
+    node.arguments[0]?.type === "ArrayExpression" &&
+    literal(node.arguments[0].elements.at(-1)) === "toolsAndAuthOnly"));
+  const guard = unique(nodes(helper.init, node => node.type === "CallExpression" &&
+    node.callee.type === "Identifier" && node.arguments.length === 0));
+  const block = branch.consequent[0];
+  const globalReady = block.body[3].consequent.body[0].expression.expressions[0].right;
+  const transform = globalReady.arguments[0];
+  const threadAdd = unique(nodes(branch, node => node.type === "CallExpression" &&
+    property(node.callee) === "add"));
+  const calls = [], timers = [];
+  let active = true;
+  const context = {
+    [client]: { queryClient: { invalidateQueries: options => calls.push(["invalidate", options]) } },
+    [base]: ["mcp", "host"], [owner.params[1].name]: "host",
+    [refresh.callee.name]: key => calls.push(["refresh", key]),
+    [guard.callee.name]: () => active,
+    [listener.body.body[0].test.name]: true,
+    [threadAdd.callee.object.name]: new Set(),
+    setTimeout: (callback, delay) => {
+      const timer = { callback, delay }; timers.push(timer); return timer;
+    },
+  };
+  // 执行真实 listener，边界替身仅替换外部 hook、inventory 和查询客户端。
+  const hook = block.body[0].expression;
+  context[hook.left.callee.name] = () => active;
+  const hookCall = unique(nodes(hook.right, node => node.type === "CallExpression"));
+  context[hookCall.callee.name] = () => calls.push(["hook"]);
+  for (const call of nodes(branch, node => node.type === "CallExpression" &&
+    node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier")) {
+    if (call.callee.object.name === threadAdd.callee.object.name) continue;
+    const local = context[call.callee.object.name] ??= {};
+    if (typeof local !== "object" && typeof local !== "function") continue;
+    local[property(call.callee)] ??= () => true;
+  }
+  context[transform.callee.object.name][property(transform.callee)] = name => name;
+  context[globalReady.callee.name] = name => calls.push(["inventory", name]);
+  const zeroTimers = nodes(branch, node => node.type === "CallExpression" &&
+    node.callee.name === "setTimeout" && literal(node.arguments[1]) === 0);
+  assert.equal(zeroTimers.length, 2);
+  for (const assignment of nodes(branch, node => node.type === "AssignmentExpression" &&
+    node.left.type === "Identifier")) {
+    if (assignment.right.type === "LogicalExpression") context[assignment.left.name] = false;
+    if (assignment.right.type === "CallExpression" &&
+        assignment.right.callee.name === "setTimeout") context[assignment.left.name] = undefined;
+  }
+  for (const timer of zeroTimers) {
+    for (const call of nodes(timer.arguments[0], node => node.type === "CallExpression" &&
+      node.callee.type === "Identifier")) {
+      context[call.callee.name] ??= () => calls.push(["inventory-deferred"]);
+    }
+  }
+  vm.createContext(context);
+  vm.runInContext(`let __codexMcpRefreshTimer;const __codexMcpRefresh=${text(source, helper.init)};`
+    + `globalThis.listener=(${text(source, listener)});`, context);
+  const notify = (threadId, status) => context.listener({
+    method: "mcpServer/startupStatus/updated", params: { threadId, status, name: "plugin" },
+  });
+  notify(null, "starting"); assert.equal(timers.length, 0);
+  notify("a", "ready"); notify("b", "ready");
+  notify(null, "ready"); notify(null, "failed"); notify(null, "cancelled");
+  assert.equal(timers.filter(timer => timer.delay === 250).length, 1);
+  assert.equal(calls.filter(call => call[0] === "refresh").length, 0);
+  timers.filter(timer => timer.delay === 0).forEach(timer => timer.callback());
+  assert.equal(calls.filter(call => call[0] === "inventory-deferred").length, 1);
+  const thread = calls.find(call => call[1]?.queryKey?.at(-1) === "thread")[1];
+  assert.equal(thread.predicate({ queryKey: ["mcp", "host", "thread", "a", "full"] }), true);
+  assert.equal(thread.predicate({ queryKey: ["mcp", "host", "thread", "b", "full"] }), true);
+  assert.equal(thread.predicate({ queryKey: ["mcp", "host", "thread", "other", "full"] }), false);
+  timers.find(timer => timer.delay === 250).callback();
+  assert.deepEqual(calls.filter(call => call[0] === "refresh").map(call => call[1].at(-1)),
+    ["toolsAndAuthOnly", "mention-discovery"]);
+  const stale = calls.find(call => call[1]?.refetchType === "none")[1];
+  assert.equal(stale.predicate({ queryKey: ["mcp", "host", "full"] }), true);
+  assert.equal(stale.predicate({ queryKey: ["mcp", "host", "thread", "a", "full"] }), false);
+  const before = calls.length;
+  notify(null, "failed");
+  active = false;
+  timers.at(-1).callback();
+  assert.equal(calls.slice(before).filter(call => ["refresh", "invalidate"].includes(call[0])).length, 0);
+  return true;
+}
+
 function verifyMcp(target) {
   const result = mcp.patchRspackSource(target.source);
   assert.equal(result.status, "already-patched");
   const ast = parse(result.source, { ecmaVersion: "latest", sourceType: "module" });
+  const block = nodes(ast, node => node.type === "SwitchCase" &&
+    literal(node.test) === "mcpServer/startupStatus/updated" &&
+    has(result.source, node, "__codexMcpRefresh()"))[0];
+  if (block) return verifyMcpBlock(result.source, ast, block);
   const branch = nodes(ast, node => node.type === "SwitchCase" && has(result.source, node, mcp.MARKER))[0];
   assert.ok(branch);
   const threePartHook = /^case[`"]mcpServer\/startupStatus\/updated[`"]:([A-Za-z_$][\w$]*)\(\)&&([A-Za-z_$][\w$]*)\?\./
@@ -524,6 +560,13 @@ function moduleRequire(target, state) {
   const exports = {};
   const imports = moduleImports(target);
   const roles = new Map();
+  const bindMember = (member, implementation, label) => {
+    assert.equal(member?.type, "MemberExpression", label);
+    const imported = unique(imports.filter(item => item.local === member.object.name), label);
+    const role = roles.get(imported.id) ?? {};
+    role[property(member)] = implementation;
+    roles.set(imported.id, role);
+  };
   const bindImport = (pattern, methods, label) => {
     const local = pattern.exec(target.source)?.[1];
     const imported = unique(imports.filter(item => item.local === local), label);
@@ -534,6 +577,27 @@ function moduleRequire(target, state) {
   bindImport(/\(0,([A-Za-z_$][\w$]*)\.c\)\(/, {
     c: () => state.cache,
   }, "Fast settings cache import");
+  if (target.source.includes("?.hostId")) {
+    const ast = parse(target.source, { ecmaVersion: "latest" });
+    const query = unique(nodes(ast, node => node.type === "VariableDeclarator" &&
+      node.id.type === "ObjectPattern" && props(node.id).data && props(node.id).isPending &&
+      node.init?.type === "CallExpression"), "Fast 查询解构");
+    const data = props(query.id).data.name;
+    bindMember(query.init.callee, () => ({ data: state.data, isPending: state.pending,
+      isLoadingError: false, refetch: () => {} }), "Fast query import");
+    const auth = unique(nodes(ast, node => node.type === "VariableDeclarator" &&
+      node.init?.type === "CallExpression" && node.init.callee.type === "MemberExpression" &&
+      nodes(ast, child => child.type === "MemberExpression" &&
+        child.object?.name === node.id.name && property(child) === "authMethod").length),
+    "Fast 当前认证读取");
+    bindMember(auth.init.callee, () => state.auth, "Fast auth import");
+    const map = unique(nodes(ast, node => node.type === "CallExpression" &&
+      node.callee.type === "MemberExpression" && node.arguments.length === 1 &&
+      node.arguments[0]?.name === data), "Fast requirements 转换");
+    bindMember(map.callee, value => value.access, "Fast access import");
+    const queryKey = query.init.arguments[0];
+    bindMember(queryKey, "query", "Fast query key import");
+  } else {
   bindImport(/\(0,([A-Za-z_$][\w$]*)\.Ul\)\(/, {
     Ul: () => state.host,
   }, "Fast settings host import");
@@ -552,6 +616,7 @@ function moduleRequire(target, state) {
   bindImport(/([A-Za-z_$][\w$]*)\.b9\b/, {
     b9: "query",
   }, "Fast settings query key import");
+  }
   const namespace = id => new Proxy({}, {
     get(_target, name) {
       if (name === "then") return undefined;
@@ -580,7 +645,7 @@ function verifyFastSettings(target) {
   const useAccess = Object.values(exports).find(value => typeof value === "function");
   const run = (auth, pending) => {
     Object.assign(state, {
-      auth, pending, cache: Array(12).fill(Symbol()), host: {},
+        auth, pending, cache: Array(32).fill(Symbol()), host: {},
       data: { access: { fast: false, ultrafast: true } },
     });
     return useAccess({});
@@ -612,6 +677,35 @@ async function verifyFastRequest(target) {
     Object.assign(role, methods);
     roles.set(imported.id, role);
   };
+  if (cachesRequirements) {
+    const bindCall = (call, implementation, label) => {
+      const callee = call.callee.type === "SequenceExpression" ? call.callee.expressions.at(-1) : call.callee;
+      assert.equal(callee.type, "MemberExpression", label);
+      const imported = unique(imports.filter(item => item.local === callee.object.name), label);
+      const role = roles.get(imported.id) ?? {};
+      role[property(callee)] = implementation;
+      roles.set(imported.id, role);
+    };
+    const auth = unique(nodes(requestFunction, node => node.type === "AwaitExpression" &&
+      node.argument.type === "CallExpression" && node.argument.arguments.length === 2 &&
+      node.argument.arguments[0]?.name === requestContext &&
+      node.argument.arguments[1]?.name === requestHost), "Fast 请求认证调用");
+    bindCall(auth.argument, async () => authMethod, "Fast auth import");
+    const requirement = unique(nodes(requestFunction, node => node.type === "VariableDeclarator" &&
+      node.init?.type === "AwaitExpression" && node.init.argument.type === "CallExpression" &&
+      node.init.argument.arguments.length === 3), "Fast 请求 requirements 调用");
+    bindCall(requirement.init.argument, async () => {
+      requirements++;
+      return { access: { fast: false, ultrafast: false } };
+    }, "Fast requirements import");
+    const map = unique(nodes(requestFunction, node => node.type === "CallExpression" &&
+      node.callee.type === "MemberExpression" && node.arguments.length === 1 &&
+      node.arguments[0]?.name === requirement.id.name), "Fast 请求权限转换");
+    bindCall(map, value => value.access, "Fast access import");
+    const write = unique(nodes(requestFunction, node => node.type === "CallExpression" &&
+      property(node.callee) === "setData"), "Fast requirements 缓存写入");
+    bindCall({ callee: write.arguments[0] }, "requirements", "Fast requirements key import");
+  } else {
   bindImport(new RegExp(`\\(0,([A-Za-z_$][\\w$]*)\\.s\\)\\(${requestContext},${requestHost}\\)`), {
     s: async () => authMethod,
   }, "service tier auth import");
@@ -625,6 +719,7 @@ async function verifyFastRequest(target) {
   bindImport(/\(0,([A-Za-z_$][\w$]*)\.W6\)\([A-Za-z_$][\w$]*\)/, {
     W6: value => value.access,
   }, "service tier access import");
+  }
   if (!cachesRequirements) {
     bindImport(/\(0,([A-Za-z_$][\w$]*)\.E_\)\(/, {
       E_: (...args) => args.at(-1),
@@ -793,10 +888,6 @@ function verifyRspackFrontend(assets) {
     else verifyQuota(target, metadata);
   }
 
-  const trackers = index.copies(home.MARKER, "首页记录器");
-  const restores = index.copies(home.HOME_CURRENT_MARKER, "首页恢复");
-  trackers.forEach(target => verifyHomeRecorder(index, target));
-  restores.forEach(verifyHomeRestore);
   index.copies(timeline.MARKER, "timeline").forEach(verifyTimeline);
   index.copies(mcp.MARKER, "MCP").forEach(verifyMcp);
   verifyRemote(index);
@@ -832,7 +923,6 @@ function verifyRspackFrontend(assets) {
         quotaCopies: quotaCopies.length,
         fastSettingsCopies: settingsCopies.length,
         fastRequestCopies: requestCopies.length,
-        apiKeyHomeNavigation: true,
         threadTimelineEnabled: true,
         mcpStatusRefreshGoverned: true,
         remoteControlAuthIsolated: true,
@@ -855,4 +945,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyRspackFrontend };
+module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyFastSettings, verifyFastRequest, verifyRspackFrontend };

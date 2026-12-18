@@ -221,3 +221,29 @@ test("当前归档行通过同一函数对象的别名连接到单条确认状�
   const missing = acorn.parse(renamedWithoutAlias, { ecmaVersion: "latest" });
   assert.equal(inspectCurrentArchiveRowLink(missing, missing.body[0], rows).length, 0);
 });
+
+test("内联批处理使用服务按 host 取得的连接和原 selection", () => {
+  const acorn = require("acorn");
+  const { nodes } = require("./patch-ast-util");
+  const { inlineArchiveBatchLinked } = require("./patch-archive-delete");
+  const source = `class Archive {
+    async deleteArchivedThreads({hostId:host,selection:selected}) {
+      let connection=this.appServerConnectionRegistry.getConnection(host);
+      return await async function({appServer,selection}) {
+        return {appServer,selection};
+      }({appServer:connection,selection:selected});
+    }
+  }`;
+  const check = text => {
+    const ast = acorn.parse(text, { ecmaVersion: "latest" });
+    const method = nodes(ast, n => n.type === "MethodDefinition")[0];
+    const batch = nodes(method, n => n.type === "CallExpression" &&
+      n.callee.type === "FunctionExpression")[0].callee;
+    return inlineArchiveBatchLinked(method, batch);
+  };
+  assert.equal(check(source), true);
+  assert.equal(check(source.replace("selection:selected});", "selection:other});")), false);
+  assert.equal(check(source.replace("appServer:connection", "appServer:other")), false);
+  assert.equal(check(source.replace("getConnection(host)", "getConnection(otherHost)")), false);
+  assert.equal(check(source.replace("this.appServerConnectionRegistry", "this.otherRegistry")), false);
+});

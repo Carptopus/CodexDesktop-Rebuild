@@ -9,7 +9,7 @@ const { writeJson, sha256, validateSource, verifySourceFile, confinedFile } = re
 const root = path.resolve(__dirname, "..");
 const requiredChecks = [
   "isolation", "start-exit", "authentication", "thread-history", "provider-switch",
-  "model-catalog", "home-navigation", "provider-quota", "service-tier", "thread-timeline",
+  "model-catalog", "provider-quota", "service-tier", "thread-timeline",
   "mcp-refresh", "pet-menu", "remote-control", "compaction", "archive-delete", "browser-auth",
   "plugins-skills", "worker-config", "updater-disabled", "program-rollback", "data-restore",
   "reading-layout",

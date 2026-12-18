@@ -98,15 +98,17 @@ function findRspackSidebarTarget(directory) {
 
 function findRspackUsageTarget(directory) {
   return unique(findFrontendModules(directory, {
-    all: ["AmbientUsageRailMenu", "codex.ambientUsage.railMenu.usage", "triggerButton"],
-    test: (source, module) => moduleExports(module).some(item => item.exported === "AmbientUsageRailMenu"),
+    all: ["codex.ambientUsage.railMenu.usage", "triggerButton"],
+    test: (source, module) => moduleExports(module).some(item =>
+      ["AmbientUsageRailMenu", "AmbientUsageSidebarMenu"].includes(item.exported)),
   }), "侧栏独立额度菜单模块");
 }
 
 function usageMenuShape(source) {
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   const exported = unique(nodes(ast, node => node.type === "Property" &&
-    key(node.key) === "AmbientUsageRailMenu" && node.value.type === "ArrowFunctionExpression" &&
+    ["AmbientUsageRailMenu", "AmbientUsageSidebarMenu"].includes(key(node.key)) &&
+    node.value.type === "ArrowFunctionExpression" &&
     node.value.body.type === "Identifier"), "原生额度菜单导出");
   const menu = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
     node.id.name === exported.value.body.name), "原生额度菜单组件");
@@ -116,11 +118,10 @@ function usageMenuShape(source) {
       .every(name => props(node.arguments[1])[name]));
   const indicator = unique(indicators, "原生额度图形");
   const mount = custom.length ? unique(custom, "独立额度圆环挂载") : indicator;
-  if (custom.length && props(mount.arguments[1]).fallback !== indicator) throw new Error("原生额度图形回退关系未知");
   const assignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
-    node.left.type === "Identifier" && node.right === mount), "额度图形赋值");
+    node.left.type === "Identifier" && node.right === indicator), "额度图形赋值");
   const button = unique(nodes(menu, node => node.type === "CallExpression" &&
-    ["aria-label", "aria-description", "pill", "children"].every(name => props(node.arguments[1])[name]) &&
+    ["aria-label", "aria-description", "children"].every(name => props(node.arguments[1])[name]) &&
     props(node.arguments[1]).children.name === assignment.left.name), "原生额度菜单按钮");
   const buttonAssignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
     node.left.type === "Identifier" && node.right === button), "额度菜单按钮赋值");
@@ -129,19 +130,17 @@ function usageMenuShape(source) {
   "原生额度下拉菜单");
   const trigger = props(dropdown.arguments[1]).triggerButton;
   if (trigger.type !== "Identifier") throw new Error("额度菜单触发器结构未知");
-  const tooltip = nodes(menu, node => node.type === "CallExpression" &&
+  const tooltip = unique(nodes(menu, node => node.type === "CallExpression" &&
     ["content", "disabled", "requiresFocus", "side", "children"].every(name => props(node.arguments[1])[name]) &&
-    props(node.arguments[1]).children.name === buttonAssignment.left.name);
+    props(node.arguments[1]).children.name === buttonAssignment.left.name), "原生额度悬停提示");
+  if (custom.length && props(mount.arguments[1]).fallback !== tooltip) throw new Error("原生额度提示回退关系未知");
   const triggerAssignment = unique(nodes(menu, node => node.type === "AssignmentExpression" &&
-    node.left.name === trigger.name && (custom.length
-      ? node.right.type === "Identifier" && node.right.name === buttonAssignment.left.name
-      : node.right === tooltip[0])), "额度菜单触发器赋值");
-  if (tooltip.length !== (custom.length ? 0 : 1)) throw new Error("额度悬停提示替换结构未知");
+    node.left.name === trigger.name && node.right === (custom.length ? mount : tooltip)), "额度菜单触发器赋值");
   const jsx = indicator.callee.type === "SequenceExpression" ? indicator.callee.expressions.at(-1) : indicator.callee;
   if (jsx.type !== "MemberExpression" || key(jsx.property) !== "jsx" || jsx.object.type !== "Identifier") {
     throw new Error("独立额度 JSX 结构未知");
   }
-  return { ast, menu, indicator, mount, button, dropdown, tooltip: tooltip[0],
+  return { ast, menu, indicator, mount, button, dropdown, tooltip,
     triggerAssignment, buttonName: buttonAssignment.left.name, jsx: jsx.object.name };
 }
 
@@ -158,24 +157,42 @@ function rspackUsageContext(sidebar, target) {
     const imported = unique(imports.filter(item => item.local === reference.object.name), "共享账户 Hook 依赖");
     return `(0,${target.requireName}(${JSON.stringify(imported.id)})[${JSON.stringify(key(reference.property))}])`;
   };
+  const menu = usageMenuShape(target.source).menu;
+  const stateHook = unique(nodes(menu, node => node.type === "CallExpression" &&
+    node.callee.type === "SequenceExpression" &&
+    node.callee.expressions.at(-1)?.type === "MemberExpression" &&
+    key(node.callee.expressions.at(-1).property) === "useState"), "原生额度菜单状态 Hook");
   return { authHook: hook(shape.authHook), readHook: hook(shape.readHook), intlHook: hook(shape.intlHook),
+    stateHook: `(${target.source.slice(stateHook.callee.start, stateHook.callee.end)})`,
     usageAtom: `${target.requireName}(${JSON.stringify(sidebar.usageAtomModule)})[${JSON.stringify(sidebar.usageAtomExport)}]`,
     jsx: usageMenuShape(target.source).jsx };
 }
 
 function componentBridges(shape) {
-  return `\n${MARKER}\nfunction ${COMPONENT}(props){const auth=${shape.authHook}();return props.hidden||auth.authMethod!==\`chatgpt\`?props.fallback:(0,${shape.jsx}.jsx)(${ACCOUNT_COMPONENT},props);}\n`
-    + `function ${ACCOUNT_COMPONENT}(props){${shape.initialize ? `${shape.initialize}();` : ""}const auth=${shape.authHook}(),usage=${shape.readHook}(${shape.usageAtom}),intl=${shape.intlHook}();return ${RENDER}({...props,auth,usage:usage.data,intl,jsx:${shape.jsx}});}\n`;
+  const state = shape.stateHook
+    ? `const [tooltipNow,setTooltipNow]=${shape.stateHook}(Date.now);` : "";
+  const tooltip = shape.stateHook ? ",tooltipNow,onTooltipOpen:setTooltipNow" : "";
+  const fallback = shape.stateHook
+    ? `const {fallback,hidden,compact,tooltip,tooltipProps,buttonType,buttonProps,...triggerProps}=props;return tooltip?(0,${shape.jsx}.jsx)(tooltip,{...triggerProps,...tooltipProps}):fallback;`
+    : "return props.fallback;";
+  return `\n${MARKER}\nfunction ${COMPONENT}(props){const auth=${shape.authHook}();if(props.hidden||auth.authMethod!==\`chatgpt\`){${fallback}}return (0,${shape.jsx}.jsx)(${ACCOUNT_COMPONENT},props);}\n`
+    + `function ${ACCOUNT_COMPONENT}(props){${shape.initialize ? `${shape.initialize}();` : ""}const auth=${shape.authHook}(),usage=${shape.readHook}(${shape.usageAtom}),intl=${shape.intlHook}();${state}return ${RENDER}({...props,auth,usage:usage.data,intl,jsx:${shape.jsx}${tooltip}});}\n`;
 }
 
 function patchUsageMenuSource(source, context) {
   try {
     const shape = usageMenuShape(source);
     if (source.includes(MENU_MARKER)) {
+      const injected = props(shape.mount.arguments[1]);
+      const same = (left, right) => left && right &&
+        source.slice(left.start, left.end) === source.slice(right.start, right.end);
       if (source.split(MENU_MARKER).length !== 2 || source.split(MARKER).length !== 2 ||
           !source.includes(MODULE) || shape.mount === shape.indicator ||
-          literal(props(shape.mount.arguments[1]).compact) !== true ||
-          literal(props(shape.mount.arguments[1]).hidden) !== false ||
+          literal(injected.compact) !== true || literal(injected.hidden) !== false ||
+          !same(injected.tooltip, shape.tooltip.arguments[0]) ||
+          !same(injected.tooltipProps, shape.tooltip.arguments[1]) ||
+          !same(injected.buttonType, shape.button.arguments[0]) ||
+          !same(injected.buttonProps, shape.button.arguments[1]) ||
           !shape.ast.body.some(node => node.id?.name === ACCOUNT_COMPONENT)) {
         throw new Error("独立额度菜单补丁标记不完整");
       }
@@ -184,13 +201,15 @@ function patchUsageMenuSource(source, context) {
     if (!context || [COMPONENT, ACCOUNT_COMPONENT, RENDER, MODULE, MARKER].some(value => source.includes(value))) {
       throw new Error("独立额度依赖缺失或注入名称已占用");
     }
-    const original = source.slice(shape.indicator.start, shape.indicator.end);
-    const mount = `(0,${shape.jsx}.jsx)(${COMPONENT},{fallback:${original},compact:true,hidden:false})`;
+    if (!context.stateHook) throw new Error("缺少原生额度状态 Hook");
+    const text = node => source.slice(node.start, node.end);
+    const mount = `(0,${shape.jsx}.jsx)(${COMPONENT},{fallback:${text(shape.tooltip)},compact:true,hidden:false,`
+      + `tooltip:${text(shape.tooltip.arguments[0])},tooltipProps:${text(shape.tooltip.arguments[1])},`
+      + `buttonType:${text(shape.button.arguments[0])},buttonProps:${text(shape.button.arguments[1])}})`;
     const patched = applyEdits(source, [
       { start: shape.menu.start, end: shape.menu.start, text: `${MENU_MARKER}\n` },
-      { start: shape.indicator.start, end: shape.indicator.end, text: mount },
-      // 原生下拉菜单仍使用原按钮；悬停提示交给我们的实时重置倒计时，避免双提示。
-      { start: shape.tooltip.start, end: shape.tooltip.end, text: shape.buttonName },
+      // 同一原生触发器内渲染圆环与 Tooltip，复用一次共享订阅并保持菜单事件。
+      { start: shape.tooltip.start, end: shape.tooltip.end, text: mount },
     ]);
     const result = `import {renderSidebarUsage as ${RENDER}} from "./${MODULE}";\n`
       + patched + componentBridges({ ...context, jsx: shape.jsx });
@@ -226,7 +245,7 @@ function analyze(source, ast, relatedSources = [], rspack) {
   const declarations = nodes(footer, node => node.type === "VariableDeclarator", { ownScope: true });
   const hookFor = name => {
     const declaration = unique(declarations.filter(node => node.id?.name === name), `侧栏变量 ${name}`);
-    if (declaration.init?.type !== "CallExpression" || !["Identifier", "SequenceExpression"].includes(declaration.init.callee.type) ||
+    if (declaration.init?.type !== "CallExpression" || !["Identifier", "SequenceExpression", "MemberExpression"].includes(declaration.init.callee.type) ||
         declaration.init.arguments.length !== 0) throw new Error(`侧栏 Hook ${name} 结构未知`);
     return declaration.init.callee.type === "Identifier" ? declaration.init.callee.name : `(${source.slice(declaration.init.callee.start, declaration.init.callee.end)})`;
   };
@@ -244,7 +263,7 @@ function analyze(source, ast, relatedSources = [], rspack) {
     throw new Error("侧栏宽度和额度可见性结构未知");
   }
   const widthRead = unique(declarations.filter(node => node.id?.name === width.alternate.name), "侧栏宽度读取");
-  if (widthRead.init?.type !== "CallExpression" || !["Identifier", "SequenceExpression"].includes(widthRead.init.callee.type)) {
+  if (widthRead.init?.type !== "CallExpression" || !["Identifier", "SequenceExpression", "MemberExpression"].includes(widthRead.init.callee.type)) {
     throw new Error("原生状态订阅读取结构未知");
   }
   const readHook = widthRead.init.callee.type === "Identifier" ? widthRead.init.callee.name : `(${source.slice(widthRead.init.callee.start, widthRead.init.callee.end)})`;

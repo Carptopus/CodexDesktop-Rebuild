@@ -128,10 +128,12 @@ async function main() {
   const declarations = nodes(account, node => node.type === "VariableDeclarator");
   const binding = name => unique(declarations.filter(node => node.id.name === name), name).init;
   const jsxCall = unique(nodes(outer, node => node.type === "CallExpression" && node.callee.type === "SequenceExpression"
-    && node.callee.expressions.at(-1)?.property?.name === "jsx"), "组件 JSX");
+    && node.callee.expressions.at(-1)?.property?.name === "jsx" &&
+    node.arguments[0]?.name === ACCOUNT_COMPONENT), "组件 JSX");
   const jsxName = jsxCall.callee.expressions.at(-1).object.name;
   const atom = {}, fallback = { type: "native-avatar", props: {} }, state = {};
-  const jsx = { jsx: (type, props) => typeof type === "function" ? type(props) : { type, props } };
+  const jsx = { jsx: (type, props) => typeof type === "function" &&
+    !(state.deferUsageTrigger && type.name === COMPONENT) ? type(props) : { type, props } };
   jsx.jsxs = jsx.jsx;
   const { renderSidebarUsage } = await import(rendererUrl);
   const context = { [jsxName]: jsx, [RENDER]: renderSidebarUsage };
@@ -175,6 +177,11 @@ async function main() {
       ((state.locale === "zh-CN" ? resetMessages[id] : null) ?? defaultMessage)
         .replace(/\{(\w+)\}/g, (_, key) => values[key]),
   }));
+  const tooltipState = declarations.find(node => node.id.type === "ArrayPattern" &&
+    node.id.elements[0]?.name === "tooltipNow");
+  if (tooltipState) bind(tooltipState.init.callee, initial => typeof initial === "function"
+    ? [state.tooltipNow ?? initial(), value => { state.tooltipNow = value; }]
+    : [state.usageMenuOpen ?? initial, value => { state.usageMenuOpen = value; }]);
   const usageReference = binding("usage").arguments[0];
   bind(usageReference, atom);
   const initialize = account.body.body[0];
@@ -301,12 +308,34 @@ async function main() {
     assert.equal(result.source.slice(shape.dropdown.start, shape.dropdown.end),
       source.slice(nativeShape.dropdown.start, nativeShape.dropdown.end), "必须原样保留原生下拉菜单");
     for (const footer of [true, false]) {
+      state.deferUsageTrigger = true;
       const menu = context[shape.menu.id.name]({ footer, menu: { actions: [], rows: [] },
         source: { kind: "included", heading: "Usage" }, usage: state.usage });
-      const button = menu.props.triggerButton;
-      assert.equal(button.props.pill, footer);
+      state.deferUsageTrigger = false;
+      const trigger = menu.props.triggerButton;
+      const slotProps = { ref: { current: null }, "aria-expanded": false, "data-state": "closed", disabled: false,
+        ...Object.fromEntries(["onClick", "onKeyDown", "onPointerDown", "onPointerEnter", "onPointerLeave"]
+          .map(name => [name, () => { state[name] = true; }])) };
+      const tooltip = jsx.jsx(trigger.type, { ...trigger.props, ...slotProps });
+      for (const [name, value] of Object.entries(slotProps).filter(([name]) => name !== "disabled")) assert.equal(tooltip.props[name], value,
+        `真实菜单的 Slot ${name} 不能被自定义组件丢弃`);
+      assert.equal(tooltip.props.disabled, menu.props.open, "菜单打开时仍禁用外层 Tooltip");
+      for (const name of ["onClick", "onKeyDown", "onPointerDown", "onPointerEnter", "onPointerLeave"]) {
+        tooltip.props[name]();
+        assert.equal(state[name], true);
+      }
+      assert.equal(tooltip.props.fallback, undefined);
+      assert.equal(tooltip.props.hidden, undefined);
+      assert.equal(tooltip.props.compact, undefined);
+      assert.equal(tooltip.props.openDelay, 100);
+      assert.equal(tooltip.props.requiresFocus, false);
+      assert.equal(tooltip.props.side, footer ? "top" : "right");
+      const button = tooltip.props.children;
+      if (props(shape.button.arguments[1]).pill) assert.equal(button.props.pill, footer);
       assert.equal(value(button.props.children), "81", "真实原生触发按钮内必须显示百分比");
       assert.equal(all(button.props.children).filter(node => node.type === "svg").length, 1, "只保留我们的圆环图形");
+      assert.equal(all(button).some(node => node.props?.title), false, "原生 Tooltip 下不能再有 HTML title");
+      assert.match(tooltip.props.content.props.children, /每周: 81%/);
       assert.equal(typeof menu.props.onOpenChange, "function");
       menu.props.onOpenChange(true);
       assert.equal(state.usageMenuOpen, true, "原生菜单开关应继续生效");

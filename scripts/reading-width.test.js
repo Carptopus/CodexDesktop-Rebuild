@@ -175,6 +175,31 @@ test("26.1209 生成的外观入口实际调用阅读设置函数", () => {
   assert.equal(row.props.control, 42);
 });
 
+test("26.1215 直接成员语言 Hook 保持调用上下文并生成外观入口", () => {
+  const source = settingsSource().replace("let u=(0,x.A)();", "let u=x.A();");
+  const patched = patchSettings(source);
+  assert.equal(patchSettings(patched), patched);
+  assert.match(patched, /__renderCodexReadingWidth\(r,e,L\.GC,\(x\.A\)\(\)\)/);
+  const react = {
+    Fragment: Symbol("Fragment"),
+    useState: initial => [typeof initial === "function" ? initial() : initial, () => {}],
+    useEffect: () => {},
+  };
+  const ui = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+  let context;
+  const x = { A() { context = this; return { locale: "zh-CN" }; } };
+  const args = executeGeneratedSettings(patched, {
+    L: { GC: function NativeRow() {} },
+    e: ui,
+    r: react,
+    x,
+  });
+  assert.equal(context, x);
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(args[3].locale, "zh-CN");
+});
+
 function executeDialogSizeRenderer(source) {
   const names = ["default", "narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"];
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
@@ -278,4 +303,64 @@ test("26.1209 完整官方资源上的设置、正文与真实桌面对话框函
   const afterHash = crypto.createHash("sha256")
     .update(fs.readFileSync(target.file)).digest("hex");
   assert.equal(afterHash, fileHash);
+});
+
+test("26.1215 真实外观模块接受直接成员语言 Hook 并执行生成设置函数", {
+  skip: !process.env.CODEX_REBUILD_1215_READING_EVIDENCE &&
+    "未提供 26.1215 完整 assets 目录",
+}, () => {
+  const evidence = process.env.CODEX_REBUILD_1215_READING_EVIDENCE;
+  assert.ok(fs.existsSync(evidence), `完整资源目录不存在：${evidence}`);
+  const settings = unique(findFrontendModules(evidence, {
+    all: ["settings.appearance.visualStyle", "chatgptAccentPicker.ChatGptAccentPicker.updateError"],
+  }), "26.1215 外观模块");
+  assert.equal(settings.id, "npdN");
+  assert.equal(path.basename(settings.file), "632125.6dec7cd5b4.js");
+  assert.ok(settings.source.includes("m.w()"));
+  const fileHash = crypto.createHash("sha256").update(fs.readFileSync(settings.file)).digest("hex");
+  const patched = patchSettings(settings.source);
+  assert.notEqual(patched, settings.source);
+  assert.equal(patchSettings(patched), patched);
+  assert.match(patched, /__renderCodexReadingWidth\(h,a,__CodexRebuildReadingRow,\(m\.w\)\(\)\)/);
+
+  const react = {
+    Fragment: Symbol("Fragment"),
+    useState: initial => [typeof initial === "function" ? initial() : initial, () => {}],
+    useEffect: () => {},
+  };
+  const ui = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+  let context;
+  const m = { w() { context = this; return { locale: "zh-CN" }; } };
+  const NativeRow = function NativeRow() {};
+  const args = executeGeneratedSettings(patched, {
+    h: react,
+    a: ui,
+    m,
+    E: { G: NativeRow },
+  });
+  assert.equal(context, m);
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(typeof args[2], "function");
+  assert.equal(args[3].locale, "zh-CN");
+  const row = args[2]({ label: "正文宽度", control: 42 });
+  assert.equal(row.type, NativeRow);
+  assert.equal(row.props.entry.title.localizedText, "正文宽度");
+  assert.equal(row.props.anchored, false);
+  assert.equal(row.props.control, 42);
+
+  const dialog = findRspackDialogTarget(evidence);
+  const dialogsPatched = patchDialogs(dialog.source);
+  assert.notEqual(dialogsPatched, dialog.source);
+  assert.equal(patchDialogs(dialogsPatched), dialogsPatched);
+  assert.match(dialogsPatched, /codex-rebuild-dialog-default/);
+
+  const entries = findFrontendModules(evidence, {
+    all: ["thread-content-responsive-max-width"],
+    any: ["@container/app-shell-main-content", "@max-thread-expanded/app-shell-main-content:"],
+  });
+  assert.ok(entries.length);
+  assert.equal(new Set([settings.file, dialog.file, ...entries.map(entry => entry.file)]).size,
+    2 + new Set(entries.map(entry => entry.file)).size);
+  assert.equal(crypto.createHash("sha256").update(fs.readFileSync(settings.file)).digest("hex"), fileHash);
 });

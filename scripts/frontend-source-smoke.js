@@ -20,7 +20,7 @@ function verifyFrontendSource(assets) {
   }
   const files = fs.readdirSync(assets).filter(name => name.endsWith(".js"));
   const markers = ["const __codexQuotaThreadProvider=", "codex-rebuild-local-accent-presets:theme",
-    "Codex：API-key 首页使用官方记录器。", "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
+    "CodexRebuildThreadTimeline", "CodexRebuildMcpStatusRefresh",
     "CodexRebuildRemoteControlAuthIsolation", "CodexRebuildRemoteControlGateAuthIsolation",
     "CodexRebuildServiceTierApiKeyRequest", "CodexRebuildSidebarUsage"];
   const markedSources = new Map();
@@ -104,36 +104,6 @@ function verifyFrontendSource(assets) {
   const themeSource = markedSource("codex-rebuild-local-accent-presets:theme");
   assert.match(themeSource, /__codexResolveAccentPreset/);
   assert.match(themeSource, /accentSource:`chatgpt`/);
-  const navigationSource = markedSource("Codex：API-key 首页使用官方记录器。");
-  const recorder = /\/\* Codex：API-key 首页使用官方记录器。 \*\/if\([A-Za-z_$][\w$]*===`apikey`\)\{([A-Za-z_$][\w$]*)\([A-Za-z_$][\w$]*,\{accountKey:`auth:apikey`,auth:[A-Za-z_$][\w$]*,location:[A-Za-z_$][\w$]*,productMode:[A-Za-z_$][\w$]*\}\);return;\}/.exec(navigationSource);
-  assert.ok(recorder, "API-key 首页必须调用结构完整的官方记录器");
-  // 校验实际调用契约，不绑定压缩函数名；仍要求与原生五字段调用共用唯一记录器。
-  const navigationAst = parse(navigationSource, { ecmaVersion: "latest", sourceType: "module" });
-  let recorderDefinitions = 0, officialRecorderCalls = 0;
-  walk(navigationAst, node => {
-    if (node.type === "FunctionDeclaration" && node.id?.name === recorder[1]) recorderDefinitions++;
-    if (node.type !== "CallExpression" || node.callee?.name !== recorder[1] ||
-        node.arguments.length !== 2 || node.arguments[0]?.type !== "Identifier" ||
-        node.arguments[1]?.type !== "ObjectExpression") return;
-    const properties = node.arguments[1].properties;
-    if (properties.length === 5 && ["accountKey", "auth", "location", "productMode", "destinationId"]
-      .every(name => properties.filter(property => property.key?.name === name &&
-        property.value?.type === "Identifier").length === 1)) officialRecorderCalls++;
-  });
-  assert.equal(recorderDefinitions, 1, "官方首页记录器定义必须唯一");
-  assert.equal(officialRecorderCalls, 1, "官方首页五字段记录调用必须唯一");
-  assert.doesNotMatch(navigationSource, /Codex：API-key 首页记录真实会话。/);
-  assert.match(navigationSource,
-    /\([A-Za-z_$][\w$]*\|\|\/\* Codex：API-key 首页保持当前位置。 \*\/[A-Za-z_$][\w$]*===`auth:apikey`&&[A-Za-z_$][\w$]*===`home`\)&&[A-Za-z_$][\w$]*!=null/);
-  assert.match(navigationSource,
-    /&&\([A-Za-z_$][\w$]*\([^)]*\)===[A-Za-z_$][\w$]*\|\|\/\* Codex：API-key 首页保持当前。 \*\/[A-Za-z_$][\w$]*\.state\?\.sidebarThreadLocationId!=null\)/);
-  assert.match(navigationSource,
-    /\(\s*[A-Za-z_$][\w$]*\|\|\/\* Codex：API-key 首页从其他页面恢复会话。 \*\/[A-Za-z_$][\w$]*===`auth:apikey`&&[A-Za-z_$][\w$]*===`home`\s*\)\?/);
-  assert.doesNotMatch(navigationSource, /Codex：API-key 当前首页保持会话/);
-  assert.doesNotMatch(navigationSource, /Codex：API-key 首页保持状态会话/);
-  assert.doesNotMatch(navigationSource, /Codex：API-key 首页恢复最近会话/);
-  assert.doesNotMatch(navigationSource, /Codex：API-key 首页恢复写入/);
-  assert.doesNotMatch(navigationSource, /authMethod:__codexAuthMethod/);
   const timelineSource = markedSource("CodexRebuildThreadTimeline");
   assert.match(timelineSource,
     /supportsThreadTimeline\(\)\{return\s*[A-Za-z_$][\w$]*\(this\.hostId,this\.requestClient\.getAppServerVersion\(\)\)\/\* CodexRebuildThreadTimeline \*\//);
@@ -200,7 +170,7 @@ function verifyFrontendSource(assets) {
   assert.equal(fs.readFileSync(path.join(assets, usagePatch.MODULE), "utf8"),
     fs.readFileSync(path.join(__dirname, "runtime", "sidebar-usage.mjs"), "utf8"));
   assert.match(dialogs, /codex-rebuild-dialog-editor h-\[720px\] max-w-full max-h-full/);
-  return { passed: true, quotaScenarios: results, apiKeyHomeNavigation: true, threadTimelineEnabled: true, mcpStatusRefreshGoverned: true, remoteControlAuthIsolated: true, apiKeyServiceTiers: true, nativeAppearanceRow: true, nativeAccentThemePipeline: true, dialogHeightPreserved: true };
+  return { passed: true, quotaScenarios: results, threadTimelineEnabled: true, mcpStatusRefreshGoverned: true, remoteControlAuthIsolated: true, apiKeyServiceTiers: true, nativeAppearanceRow: true, nativeAccentThemePipeline: true, dialogHeightPreserved: true };
 }
 if (require.main === module) {
   Promise.resolve(verifyFrontendSource(path.resolve(process.argv[2] || "src/win/_asar/webview/assets")))

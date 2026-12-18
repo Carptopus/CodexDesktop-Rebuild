@@ -943,6 +943,24 @@ function parseRspackModule(module) {
 
 // 26.1201 将单条/项目/全部删除合并为 selection，并把批处理移至主进程。
 // 只在 UI、管理器、服务及其真实导出调用全部连通时接受这条原生路径。
+function inlineArchiveBatchLinked(method, batch) {
+  const input = method.value.params[0];
+  const binding = name => input?.type === "ObjectPattern"
+    ? input.properties.find(p => p.type === "Property" && key(p.key) === name)?.value : null;
+  const host = binding("hostId"), selection = binding("selection");
+  if (host?.type !== "Identifier" || selection?.type !== "Identifier") return false;
+  const calls = nodes(method, n => n.type === "CallExpression" && n.callee === batch);
+  if (calls.length !== 1) return false;
+  const server = objectProperty(calls[0].arguments[0], "appServer")?.value;
+  const selected = objectProperty(calls[0].arguments[0], "selection")?.value;
+  if (server?.type !== "Identifier" || selected?.name !== selection.name) return false;
+  return nodes(method, n => n.type === "VariableDeclarator" && n.id.name === server.name &&
+    n.init?.type === "CallExpression" && memberName(n.init.callee) === "getConnection" &&
+    n.init.arguments[0]?.name === host.name &&
+    memberName(n.init.callee.object) === "appServerConnectionRegistry" &&
+    n.init.callee.object.object?.type === "ThisExpression").length === 1;
+}
+
 function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
   const uiAst = parseRspackModule(ui);
   const calls = (root, name) => nodes(root, n => n.type === "CallExpression" &&
@@ -986,19 +1004,15 @@ function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
     !nodes(runtimeMethods[0], n => n.type === "MemberExpression" && memberName(n) === "threadArchive").length) return null;
 
   const mains = mainSources.map(source => ({ source, ast: acorn.parse(source, { ecmaVersion: "latest", sourceType: "script" }) }));
-  const batches = mains.flatMap(main => nodes(main.ast, n => n.type === "FunctionDeclaration" &&
+  const batches = mains.flatMap(main => nodes(main.ast, n =>
+    (n.type === "FunctionDeclaration" || n.type === "FunctionExpression" &&
+      n.params.length === 1 && n.params[0].type === "ObjectPattern" &&
+      ["appServer", "selection"].every(name => n.params[0].properties.some(p => key(p.key) === name))) &&
     calls(n, "sendAppServerRequest").some(c => literal(c.arguments[0]) === "thread/delete") &&
     calls(n, "listThreads").some(c => archiveStaticBoolean(objectProperty(c.arguments[0], "archived")?.value) === true))
     .map(fn => ({ ...main, fn })));
   if (batches.length !== 1) return null;
   const batch = batches[0];
-  const moduleOwners = nodes(batch.ast, n => n.type === "Property" && n.value?.type === "FunctionExpression" &&
-    n.start < batch.fn.start && n.end > batch.fn.end);
-  if (moduleOwners.length !== 1) return null;
-  const exports = nodes(moduleOwners[0].value.body, n => n.type === "Property" &&
-    n.value?.type === "ArrowFunctionExpression" && n.value.body?.name === batch.fn.id.name);
-  if (exports.length !== 1) return null;
-  const exportName = key(exports[0].key), moduleId = key(moduleOwners[0].key);
   const services = mains.flatMap(main => nodes(main.ast, n => n.type === "MethodDefinition" && key(n.key) === "deleteArchivedThreads")
     .map(method => ({ ...main, method })));
   if (services.length !== 1) return null;
@@ -1010,6 +1024,21 @@ function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
     n.right?.type === "NewExpression" && n.right.callee?.name === serviceClasses[0].id.name).length ||
     !nodes(service.ast, n => n.type === "Property" && key(n.key) === "threadArchive" &&
       memberName(n.value) === "threadArchive" && n.value.object?.type === "ThisExpression").length) return null;
+  if (batch.fn.type === "FunctionExpression") {
+    // 26.1215 把批处理内联到服务方法，仍须核对连接与 selection 的实际传递。
+    if (service.ast !== batch.ast || !inlineArchiveBatchLinked(service.method, batch.fn) ||
+        !calls(service.method, "notifyAutomationRunsUpdated").length) return null;
+    return { mutationFunction: screens[0].id.name,
+      rowFunction: inspectArchiveRowFunctions(uiAst, ui.source, true)[0].id.name,
+      deleteProps: 1, selection: true, batchFunction: "<inline>", inline: true };
+  }
+  const moduleOwners = nodes(batch.ast, n => n.type === "Property" && n.value?.type === "FunctionExpression" &&
+    n.start < batch.fn.start && n.end > batch.fn.end);
+  if (moduleOwners.length !== 1) return null;
+  const exports = nodes(moduleOwners[0].value.body, n => n.type === "Property" &&
+    n.value?.type === "ArrowFunctionExpression" && n.value.body?.name === batch.fn.id.name);
+  if (exports.length !== 1) return null;
+  const exportName = key(exports[0].key), moduleId = key(moduleOwners[0].key);
   const helperCalls = calls(service.method, exportName);
   if (helperCalls.length !== 1 || !objectProperty(helperCalls[0].arguments[0], "appServer") ||
     !objectProperty(helperCalls[0].arguments[0], "selection")) return null;
@@ -1290,6 +1319,7 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  inlineArchiveBatchLinked,
   inspectSelectionArchiveDelete,
   locateRspackArchiveArtifacts,
   analyzeArchivedListProviders,

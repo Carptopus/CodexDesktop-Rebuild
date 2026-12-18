@@ -184,7 +184,7 @@ function patchSettings(source) {
   walk(rowContext, node => { if (node.type === "VariableDeclarator") fontDeclarations.push(node); });
   walk(rowContext, node => {
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && key(node.callee.property) === "formatMessage") {
-      const declaration = fontDeclarations.find(item => item.id.name === node.callee.object.name && item.init?.type === "CallExpression" && ["Identifier", "SequenceExpression"].includes(item.init.callee.type));
+      const declaration = fontDeclarations.find(item => item.id.name === node.callee.object.name && item.init?.type === "CallExpression" && ["Identifier", "MemberExpression", "SequenceExpression"].includes(item.init.callee.type));
       if (declaration) intlCalls.push(source.slice(declaration.init.callee.start, declaration.init.callee.end));
     }
   });

@@ -285,7 +285,7 @@ function validatePatchedSource(source) {
   }
   const disableCalls = descendants(isolated[0].consequent, node => node.type === "CallExpression" &&
     propertyName(node.callee) === "catch" && node.callee.object?.type === "CallExpression" &&
-    ["Identifier", "SequenceExpression"].includes(node.callee.object.callee.type) && node.callee.object.arguments.length === 2 &&
+    ["Identifier", "MemberExpression", "SequenceExpression"].includes(node.callee.object.callee.type) && node.callee.object.arguments.length === 2 &&
     node.callee.object.arguments[0].type === "Identifier" &&
     source.slice(node.callee.object.arguments[1].start, node.callee.object.arguments[1].end) === "!1");
   if (disableCalls.length !== 1) throw new Error("Remote Control 非 ChatGPT 未强制同步 disable");
@@ -467,9 +467,41 @@ function patchRspackSource(source, { requireName, authId, authExport }) {
   const gateCatches = descendants(gate, node => node.type === "CallExpression" && propertyName(node.callee) === "catch");
   const gateEffects = descendants(gate, node => node.type === "CallExpression" && propertyName(memberCallee(node)) === "useEffect");
   if (!oneToOne || !remote || !loading || service.length !== 1 || gateCatches.length !== 1 || gateEffects.length !== 1) throw new Error("Rspack Remote Control native bridge 漂移");
-  const enabled = gateCatches[0].callee.object.arguments[0]?.properties?.find(p => p.key.name === "enabled")?.value;
-  if (enabled?.type !== "Identifier") throw new Error("Rspack Remote Control enabled binding 漂移");
-  const gateReplacement = `function ${gate.id.name}(){let{checkGate:${checker},isLoading:${loading}}=${text(gateState[0].init)},__codexRemoteGateAccount=${readAuth},__codexOne=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&${text(oneToOne)},__codexEnabled=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&(${text(remote)}||__codexOne),${enabled.name}=__codexEnabled;${callable(gateEffects[0].callee)}(()=>{if(${loading}||__codexRemoteGateAccount?.authLoading)return;let __codexService=${text(service[0].init)};__codexService?.setRemoteControlEnabled({enabled:__codexEnabled,oneToOnePairingInAppEnabled:__codexOne}).catch(${text(gateCatches[0].arguments[0])})},[${loading},__codexOne,__codexEnabled,__codexRemoteGateAccount?.authLoading,__codexRemoteGateAccount?.authMethod]);return null}${GATE_MARKER}`;
+  const syncObject = gateCatches[0].callee.object.arguments[0];
+  const enabled = syncObject?.properties?.find(p => p.key.name === "enabled")?.value;
+  const pairing = syncObject?.properties?.find(p => p.key.name === "oneToOnePairingInAppEnabled")?.value;
+  if (enabled?.type !== "Identifier" || pairing?.type !== "Identifier") throw new Error("Rspack Remote Control enabled binding 漂移");
+  const effectArgument = gateEffects[0].arguments[0];
+  const effectAssignments = effectArgument?.type === "Identifier"
+    ? descendants(gate, node => node.type === "AssignmentExpression" &&
+      node.left?.type === "Identifier" && node.left.name === effectArgument.name &&
+      node.right?.type === "ArrowFunctionExpression") : [];
+  const effectCallback = effectArgument?.type === "ArrowFunctionExpression" ? effectArgument :
+    effectAssignments.length === 1 ? effectAssignments[0].right : null;
+  const isAbortController = node => node.type === "NewExpression" &&
+    node.callee?.type === "Identifier" && node.callee.name === "AbortController";
+  const isMethodCall = name => node => node.type === "CallExpression" &&
+    propertyName(memberCallee(node)) === name;
+  const effectControllers = effectCallback ? descendants(effectCallback, isAbortController) : [];
+  const effectTimers = effectCallback ? descendants(effectCallback, isMethodCall("setTimeout")) : [];
+  const effectFocusListeners = effectCallback ? descendants(effectCallback, isMethodCall("addEventListener")) : [];
+  const gateHasRetry = descendants(gate, isAbortController).length > 0 ||
+    descendants(gate, isMethodCall("setTimeout")).length > 0;
+  const retryEffect = !!effectCallback && effectCallback.params.length === 0 &&
+    effectCallback.body?.type === "BlockStatement" &&
+    effectControllers.length === 1 && effectTimers.length === 1 && effectFocusListeners.length === 1;
+  if (gateHasRetry && (!retryEffect || !text(effectCallback).includes(`enabled:${enabled.name}`) ||
+      !text(effectCallback).includes(`oneToOnePairingInAppEnabled:${pairing.name}`))) {
+    throw new Error("Rspack Remote Control 重试 effect 结构漂移");
+  }
+  const gateReplacement = retryEffect
+    ? `function ${gate.id.name}(){let{checkGate:${checker},isLoading:${loading}}=${text(gateState[0].init)},__codexRemoteGateAccount=${readAuth},${pairing.name}=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&${text(oneToOne)},${enabled.name}=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&(${text(remote)}||${pairing.name});${callable(gateEffects[0].callee)}(()=>{if(__codexRemoteGateAccount?.authLoading)return;return (${text(effectCallback)})()},[${loading},${pairing.name},${enabled.name},__codexRemoteGateAccount?.authLoading,__codexRemoteGateAccount?.authMethod]);return null}${GATE_MARKER}`
+    : `function ${gate.id.name}(){let{checkGate:${checker},isLoading:${loading}}=${text(gateState[0].init)},__codexRemoteGateAccount=${readAuth},__codexOne=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&${text(oneToOne)},__codexEnabled=__codexRemoteGateAccount?.authMethod===\`chatgpt\`&&(${text(remote)}||__codexOne),${enabled.name}=__codexEnabled;${callable(gateEffects[0].callee)}(()=>{if(${loading}||__codexRemoteGateAccount?.authLoading)return;let __codexService=${text(service[0].init)};__codexService?.setRemoteControlEnabled({enabled:__codexEnabled,oneToOnePairingInAppEnabled:__codexOne}).catch(${text(gateCatches[0].arguments[0])})},[${loading},__codexOne,__codexEnabled,__codexRemoteGateAccount?.authLoading,__codexRemoteGateAccount?.authMethod]);return null}${GATE_MARKER}`;
+  if (retryEffect && (!gateReplacement.includes(text(effectCallback)) ||
+      !gateReplacement.includes(`enabled:${enabled.name}`) ||
+      !gateReplacement.includes(`oneToOnePairingInAppEnabled:${pairing.name}`))) {
+    throw new Error("Rspack Remote Control 重试 effect 未完整保留");
+  }
   let next = source;
   for (const edit of [{ start: fn.start, end: fn.end, replacement }, { start: gate.start, end: gate.end, replacement: gateReplacement }].sort((a,b)=>b.start-a.start)) {
     next = next.slice(0,edit.start) + edit.replacement + next.slice(edit.end);

@@ -20,6 +20,63 @@ test("Rspack memo 缓存随 API-key、ChatGPT 和 Bedrock 认证切换更新", (
   assert.equal(patchRspackSource(result.source, "settings").status, "already-patched");
 });
 
+function helperSettingsFixture() {
+  return [
+    'function authSupported(e){return"chatgpt"===e||"personalAccessToken"===e||"amazonBedrock"===e}',
+    "function useAccess(host,query,map){",
+    "let t,loading,access,pending=query.isPending,h=host.authMethod;",
+    "t=authSupported(h);let gate=t;",
+    "loading=!!host.isLoading||gate&&pending;",
+    "access=gate&&!loading&&null!=query.data?map(query.data):null;",
+    "return{serviceTierAccess:access,isLoading:loading}}",
+  ].join("");
+}
+
+test("独立的认证白名单 helper 与 memo 消费者一起适配", () => {
+  const result = patchRspackSource(helperSettingsFixture(), "settings");
+  assert.equal(result.status, "patched");
+  assert.match(result.source, /return\(e\)===`apikey`\?\/\* CodexRebuildServiceTierApiKeyAuth \*\/`apikey`:/);
+  assert.match(result.source, /gate!==`apikey`&&\(gate&&pending\)/);
+  assert.match(result.source, /gate===`apikey`\?\{fast:!0,ultrafast:!0\}\/\* CodexRebuildServiceTierApiKeyAccess \*\/:/);
+
+  const runtime = Function("host", "query", "map", `${result.source};return useAccess(host,query,map)`);
+  assert.deepEqual(runtime({ authMethod: "apikey", isLoading: false },
+    { data: null, isPending: true }, () => null),
+  { serviceTierAccess: { fast: true, ultrafast: true }, isLoading: false });
+  assert.deepEqual(runtime({ authMethod: "amazonBedrock", isLoading: false },
+    { data: { fast: false }, isPending: false }, value => value),
+  { serviceTierAccess: { fast: false }, isLoading: false });
+  assert.equal(runtime({ authMethod: "copilot", isLoading: false },
+    { data: { fast: false }, isPending: false }, value => value).serviceTierAccess, null);
+  assert.equal(patchRspackSource(result.source, "settings").status, "already-patched");
+});
+
+test("认证 helper 已拆出但消费者门槛结构未知时明确失败", () => {
+  const source = helperSettingsFixture().replace("gate&&pending", "pending");
+  assert.throws(() => patchRspackSource(source, "settings"), /设置门槛数量异常/);
+});
+
+function requestHelperFixture() {
+  return 'async function readTier(e,t){let n=await getAuth(e,t);' +
+    'if("chatgpt"!==n&&"personalAccessToken"!==n&&"amazonBedrock"!==n)return null;' +
+    'let s=await getRequirements(e,t,{priority:"critical"});' +
+    "return e.query.setData(key,{authMethod:n,hostId:t},s),map(s)}";
+}
+
+test("请求权限 helper 在读取认证后、账户查询前接入 API-key", async () => {
+  const result = patchRspackSource(requestHelperFixture(), "request");
+  assert.equal(result.status, "patched");
+  assert.match(result.source, /if\(n===`apikey`\)return\{fast:!0,ultrafast:!0\}\/\* CodexRebuildServiceTierApiKeyRequest \*\/;/);
+  let requirements = 0;
+  const runtime = Function("getAuth", "getRequirements", "map", "key",
+    `${result.source};return readTier`)(async () => "apikey",
+  async () => { requirements++; return null; }, value => value, "key");
+  const context = { query: { setData() {} } };
+  assert.deepEqual(await runtime(context, "local"), { fast: true, ultrafast: true });
+  assert.equal(requirements, 0);
+  assert.equal(patchRspackSource(result.source, "request").status, "already-patched");
+});
+
 const {
   REQUEST_ACCESS_MARKER,
   SETTINGS_ACCESS_MARKER,
