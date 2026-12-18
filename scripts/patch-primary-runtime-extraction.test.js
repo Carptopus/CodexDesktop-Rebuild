@@ -166,10 +166,11 @@ test("真实系统 tar 在普通路径和符号链接路径上均可解压", asy
   await normal.extract("-xzf", archive, normalTarget);
   assert.equal(fs.readFileSync(path.join(normalTarget, "payload.txt"), "utf8"), payload);
   if (process.platform === "win32") {
-    assert.equal(normal.calls[0].cwd, fs.realpathSync(archives));
+    const archiveDir = fs.realpathSync.native(archives);
+    assert.equal(normal.calls[0].cwd, archiveDir);
     assert.equal(
       normal.calls[0].args[4],
-      path.relative(fs.realpathSync(archives), fs.realpathSync(normalTarget)),
+      path.relative(archiveDir, fs.realpathSync.native(normalTarget)),
     );
   }
 
@@ -213,10 +214,11 @@ test("真实系统 tar 在普通路径和符号链接路径上均可解压", asy
   await linked.extract("-xzf", linkedArchive, linkedTarget);
   assert.equal(fs.readFileSync(path.join(linkedTarget, "payload.txt"), "utf8"), payload);
   if (process.platform === "win32") {
-    assert.equal(linked.calls[0].cwd, fs.realpathSync(archives));
+    const archiveDir = fs.realpathSync.native(archives);
+    assert.equal(linked.calls[0].cwd, archiveDir);
     assert.equal(
       linked.calls[0].args[4],
-      path.relative(fs.realpathSync(archives), fs.realpathSync(linkedTarget)),
+      path.relative(archiveDir, fs.realpathSync.native(linkedTarget)),
     );
   }
 });
