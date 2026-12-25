@@ -50,6 +50,10 @@ function findRspackModuleCopies(directory, id) {
 }
 
 function findRspackSidebarTarget(directory) {
+  const owl = findFrontendModules(directory, {
+    all: ["codex.ambientUsage.usageMenu.manageUsage", "reserveRemaining", "ambient_usage", "hideUsage", "sidebarInvite"],
+  });
+  if (owl.length) return { ...unique(owl, "OWL 侧栏额度模块"), owl: true };
   const target = unique(findFrontendModules(directory, {
     all: ["codex.profileFooter.settingsFallback", "codex.profileFooter.loadingProfile", "sidebarFooter", "hideUsage"],
     test: isSidebarSignature,
@@ -94,6 +98,101 @@ function findRspackSidebarTarget(directory) {
   }
   return { ...target, usageAtomModule: queryImport.id, usageAtomExport: queryExport.exported,
     usageAtomExpression: `${target.requireName}(${JSON.stringify(queryImport.id)})[${JSON.stringify(queryExport.exported)}]` };
+}
+
+// OWL 持有按钮和菜单。React 只通过同一侧栏的 portal 提供按钮内容，不另建查询。
+function patchOwlUsage(source) {
+  const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+  const text = node => source.slice(node.start, node.end);
+  const functions = ast.body.filter(node => node.type === "FunctionDeclaration");
+  const find = (label, ...anchors) => unique(functions.filter(fn =>
+    anchors.every(anchor => contains(source, fn, anchor))), label);
+  const host = find("侧栏宿主", "sidebarInvite:", "profile_menu", "getInput:", "collapsed:", ".auth.userId",
+    "account_id:", "user_id:", "isCurrent:", "ambient:", "environment:", "profile:", "intl:");
+  const portal = find("侧栏 React portal", ".createPortal)", ".useState)", "attach:", "content:");
+  const trigger = find("OWL 额度按钮", "reserveRemaining:", '"$oclick"', '"aria-expanded"', '"aria-describedby"');
+  const menu = find("OWL 额度菜单", "codex.ambientUsage.usageMenu.manageUsage", ".cleanups", "/settings/usage");
+  const match = (value, regex, label) => unique([...value.matchAll(regex)], label);
+  const [, state] = match(text(portal), /\(0,([\w$]+\.useState)\)\(null\)/g, "portal 状态");
+  const [, jsx, tooltip] = match(source,
+    /\(0,([\w$]+)\.jsx\)\(([\w$]+\.[\w$]+),\{content:[\w$]+\.tooltip,disabled:[\w$]+,openDelay:250,side:"bottom",maxWidth:512/g,
+    "侧栏原生悬停提示");
+  const [, attach, detach] = match(text(menu),
+    /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+,[\w$]+\),\([\w$]+\.cleanups\?\?=\[\]\)\.push\(\(\)=>[\w$]+&&([\w$]+\.[\w$]+)\([\w$]+\.b,[\w$]+\.a\)\)/g,
+    "OWL 原生 ref 生命周期");
+  const input = unique(nodes(host, node => node.type === "ObjectExpression" &&
+    props(node).collapsed && node.properties[0]?.type === "SpreadElement"), "侧栏输入");
+  const model = input.properties[0].argument.name;
+  const result = unique(host.body.body.filter(node => node.type === "ReturnStatement"), "侧栏返回值");
+  if (!model || !contains(source, result, "(0," + jsx + ".jsx)") || !contains(source, result, text(input))) {
+    throw new Error("侧栏宿主输入关系未知");
+  }
+  const scope = trigger.params[1].name;
+  const args = unique(nodes(trigger, node => node.type === "VariableDeclarator" &&
+    node.id.type === "ObjectPattern" && node.init?.name === trigger.params[2].name), "额度按钮参数");
+  const env = props(args.id)[2]?.name;
+  const usageView = unique(nodes(ast, node => node.type === "FunctionExpression" &&
+    props(node.params[0]).env && props(node.params[0]).model && contains(source, node, "ambient_usage")), "额度视图");
+  const viewEnv = props(usageView.params[0]).env.name;
+  const dispatch = unique(nodes(usageView, node => node.type === "CallExpression" &&
+    node.arguments[4]?.name === trigger.id.name), "额度按钮调用");
+  if (!env || dispatch.arguments[7]?.consequent?.elements?.[2]?.name !== viewEnv) throw new Error("额度视图环境传递已变化");
+  const click = unique(nodes(trigger, node => node.type === "CallExpression" &&
+    literal(node.arguments[1]) === "$oclick" && contains(source, node, ".currentTarget")), "额度按钮点击");
+  const button = click.arguments[0].name;
+  const slot = index => unique(nodes(trigger, node => node.type === "CallExpression" &&
+    node.arguments[0]?.name === scope && literal(node.arguments[1]) === index &&
+    node.arguments.length >= 8), "额度插槽 " + index);
+  const graphics = [slot(2), slot(3)];
+  if (!button || slot(4).arguments[4]?.name !== menu.id.name || literal(graphics[0].arguments[5]) !== null ||
+      !graphics.every(node => text(node.arguments[2]) === text(slot(1).arguments[2]))) {
+    throw new Error("额度按钮和菜单关联未知");
+  }
+  const info = unique(nodes(trigger, node => node.type === "ObjectPattern" &&
+    props(node).description && props(node).label && props(node).reserveRemaining), "额度说明");
+  const titles = nodes(trigger, node => node.type === "LogicalExpression" && node.operator === "??" &&
+    node.left.name === props(info).description.name && node.right.name === props(info).label.name);
+  if (titles.length !== 2) throw new Error("额度 title 初始化或更新未知");
+
+  const bridge = [
+    MARKER, MENU_MARKER,
+    'function __codexBindUsage(scope,ref,button){if(ref){' + attach + '(scope,ref,button);(scope.cleanups??=[]).push(()=>' + detach + '(ref,button))}}',
+    'function ' + COMPONENT + '({env}){const [tooltipNow,onTooltipOpen]=(0,' + state + ')(Date.now);',
+    'const {authMethod,auth,ambient}=env.profile;if(authMethod!=="chatgpt"||!auth||!ambient)return null;',
+    'return ' + RENDER + '({auth,usage:ambient.usage,intl:env.intl,jsx:' + jsx + ',compact:true,tooltip:' + tooltip +
+    ',tooltipProps:{side:"top"},buttonType:"span",buttonProps:{style:{display:"inline-flex"}},tooltipNow,onTooltipOpen})}',
+  ].join("\n");
+  const setup = 'const __usagePortal=' + portal.id.name + '((0,' + jsx + '.jsx)(' + COMPONENT + ',{env:' + model + '.environment}));';
+  const binding = '__codexBindUsage(' + scope + ',__usageRef,' + button + ')';
+  const ref = 'const __usageRef=' + env + '.__usageAttach;';
+  const inputProp = ',environment:{...' + model + '.environment,__usageAttach:' + model +
+    '.environment.profile.authMethod==="chatgpt"?__usagePortal.attach:null}';
+  // 两个图形分支仍占用原来的 OWL 插槽。关闭中心图标时也要关闭它的备用图标。
+  const hidden = [...graphics.map(node => node.arguments[3]), graphics[1].arguments[5]];
+  if (source.includes(MARKER)) {
+    if (![bridge, MODULE, setup, binding, ref, inputProp, '__usagePortal.content'].every(value => source.split(value).length === 2) ||
+        !hidden.every(node => text(node).startsWith("__usageRef?null:")) ||
+        !titles.every(node => source.slice(0, node.start).endsWith("__usageRef?void 0:"))) {
+      throw new Error("OWL 额度补丁不完整");
+    }
+    return { status: "already-patched", source };
+  }
+  if ([COMPONENT, RENDER, "__usagePortal", "__usageRef", "__usageAttach", "__codexBindUsage", MODULE, MENU_MARKER]
+    .some(value => source.includes(value))) throw new Error("OWL 额度注入名称已占用");
+  const insert = (start, text) => ({ start, end: start, text });
+  const patched = applyEdits(source, [
+    insert(0, 'import {renderSidebarUsage as ' + RENDER + '} from "./' + MODULE + '";\n'),
+    insert(host.start, bridge + "\n"),
+    insert(result.start, setup),
+    insert(input.end - 1, inputProp),
+    insert(result.argument.start, '(0,' + jsx + '.jsxs)(' + jsx + '.Fragment,{children:[('),
+    insert(result.argument.end, '),__usagePortal.content]})'),
+    insert(trigger.body.body[0].end, ref),
+    insert(click.end, ';' + binding),
+    ...hidden.map(node => insert(node.start, "__usageRef?null:")),
+    ...titles.map(node => insert(node.start, "__usageRef?void 0:")),
+  ]);
+  return { status: "patched", source: patched };
 }
 
 function findRspackUsageTarget(directory) {
@@ -417,9 +516,9 @@ function main() {
     if (!platform && !fs.existsSync(directory)) continue;
     if (isRspackFrontend(directory)) {
       const sidebar = findRspackSidebarTarget(directory);
-      const targetFile = findRspackUsageTarget(directory);
-      // 与账户菜单订阅完全相同的自动查询 Atom，沿用原生推送、账户隔离与刷新。
-      const result = patchUsageMenuSource(targetFile.source, rspackUsageContext(sidebar, targetFile));
+      const targetFile = sidebar.owl ? sidebar : findRspackUsageTarget(directory);
+      const result = sidebar.owl ? patchOwlUsage(sidebar.source)
+        : patchUsageMenuSource(targetFile.source, rspackUsageContext(sidebar, targetFile));
       if (!["patched", "already-patched"].includes(result.status)) throw new Error(result.reason ?? result.status);
       const importLine = 'import {renderSidebarUsage as '+RENDER+'} from "./'+MODULE+'";';
       const body = result.source.replace(importLine, '/* '+MODULE+' */');
@@ -453,4 +552,4 @@ function main() {
 if (require.main === module) main();
 module.exports = { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
   findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
-  isSidebarSignature, patchRail, patchSource };
+  isSidebarSignature, patchRail, patchSource, patchOwlUsage };

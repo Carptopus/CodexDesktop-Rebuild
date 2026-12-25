@@ -22,6 +22,8 @@ const {
   findFrontendModules,
   isRspackFrontend,
   replaceFrontendModule,
+  moduleImports,
+  moduleExports,
 } = require("./rspack-util");
 
 function walkArchive(node, visitor) {
@@ -961,7 +963,65 @@ function inlineArchiveBatchLinked(method, batch) {
     n.init.callee.object.object?.type === "ThisExpression").length === 1;
 }
 
-function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
+function inspectSelectionManagerDeleteChain(manager, frontendModules) {
+  const ast = parseRspackModule(manager);
+  const methods = nodes(ast, n => n.type === "MethodDefinition" &&
+    key(n.key) === "deleteArchivedConversations" && n.kind === "method");
+  if (methods.length !== 1) return false;
+  const method = methods[0];
+  const calls = (root, name) => nodes(root, n => n.type === "CallExpression" &&
+    memberName(n.callee) === name);
+  if (calls(method, "deleteArchivedThreads").length === 1 &&
+      calls(method, "handleThreadDeletion").length === 1) return true;
+
+  // 26.1218 把删除及缓存清理移到导入的 helper；核对真实模块边和数据传递。
+  const returned = method.value.body.body;
+  if (returned.length !== 1 || returned[0].type !== "ReturnStatement") return false;
+  const call = returned[0].argument;
+  if (call?.type !== "CallExpression" || call.callee.type !== "MemberExpression" ||
+      call.callee.object.type !== "Identifier" || call.arguments.length !== 2) return false;
+  const selection = method.value.params[0];
+  if (selection?.type !== "Identifier" || call.arguments[1]?.name !== selection.name) return false;
+  const context = call.arguments[0];
+  const isThis = name => {
+    const value = objectProperty(context, name)?.value;
+    return value?.type === "MemberExpression" && value.object.type === "ThisExpression" && memberName(value) === name;
+  };
+  const handler = objectProperty(context, "handleThreadDeletion")?.value;
+  if (!isThis("hostId") || !isThis("runtime") || handler?.type !== "CallExpression" ||
+      memberName(handler.callee) !== "bind" || memberName(handler.callee.object) !== "handleThreadDeletion" ||
+      handler.callee.object.object?.type !== "ThisExpression" || handler.arguments.length !== 1 ||
+      handler.arguments[0].type !== "ThisExpression") return false;
+  const imports = moduleImports(manager).filter(item => item.local === call.callee.object.name);
+  if (imports.length !== 1) return false;
+  const helpers = frontendModules.filter(module => module.id === imports[0].id);
+  if (helpers.length !== 1) return false;
+  const helper = helpers[0];
+  const exports = moduleExports(helper).filter(item => item.exported === memberName(call.callee));
+  if (exports.length !== 1) return false;
+  const functions = nodes(parseRspackModule(helper), n => n.type === "FunctionDeclaration" && n.id.name === exports[0].value);
+  if (functions.length !== 1) return false;
+  const fn = functions[0], [input, selected] = fn.params;
+  if (!fn.async || input?.type !== "Identifier" || selected?.type !== "Identifier") return false;
+  const onContext = (node, name) => node?.type === "MemberExpression" &&
+    node.object?.name === input.name && memberName(node) === name;
+  const requests = calls(fn, "deleteArchivedThreads");
+  if (requests.length !== 1 || !onContext(requests[0].callee.object, "runtime") ||
+      requests[0].arguments.length !== 2 || !onContext(requests[0].arguments[0], "hostId") ||
+      requests[0].arguments[1]?.name !== selected.name) return false;
+  const results = nodes(fn, n => n.type === "VariableDeclarator" && n.id.type === "Identifier" &&
+    n.init?.type === "AwaitExpression" && n.init.argument === requests[0]);
+  if (results.length !== 1) return false;
+  const result = results[0].id.name;
+  const cleanup = calls(fn, "handleThreadDeletion");
+  if (cleanup.length !== 1 || !onContext(cleanup[0].callee, "handleThreadDeletion") ||
+      cleanup[0].arguments.length !== 1 || memberName(cleanup[0].arguments[0]) !== "deletedThreadIds" ||
+      cleanup[0].arguments[0].object?.name !== result) return false;
+  return nodes(fn, n => n.type === "ReturnStatement" && (n.argument?.name === result ||
+    n.argument?.type === "SequenceExpression" && n.argument.expressions.at(-1)?.name === result)).length === 1;
+}
+
+function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources, frontendModules = []) {
   const uiAst = parseRspackModule(ui);
   const calls = (root, name) => nodes(root, n => n.type === "CallExpression" &&
     memberName(n.callee?.type === "SequenceExpression" ? n.callee.expressions.at(-1) : n.callee) === name);
@@ -990,10 +1050,7 @@ function inspectSelectionArchiveDelete(ui, manager, runtime, mainSources) {
   });
   if (screens.length !== 1) return null;
   const managerAst = parseRspackModule(manager);
-  const methods = nodes(managerAst, n => n.type === "MethodDefinition" &&
-    key(n.key) === "deleteArchivedConversations" && n.kind === "method");
-  if (methods.length !== 1 || calls(methods[0], "deleteArchivedThreads").length !== 1 ||
-    calls(methods[0], "handleThreadDeletion").length !== 1) return null;
+  if (!inspectSelectionManagerDeleteChain(manager, frontendModules)) return null;
   if (!nodes(managerAst, n => n.type === "FunctionDeclaration" || n.type === "FunctionExpression" ||
     n.type === "ArrowFunctionExpression").some(handlesDeletedNotification)) return null;
   const runtimeMethods = nodes(parseRspackModule(runtime), n => n.type === "Property" && key(n.key) === "deleteArchivedThreads");
@@ -1106,7 +1163,7 @@ function locateRspackArchiveArtifacts(assetsDir) {
   const selectionUi = modules.filter(module => module.source.includes("DataControlsSettings") && module.source.includes("deleteArchivedConversations"));
   const selectionManager = modules.filter(module => /deleteArchivedConversations\([^)]*\)\{/.test(module.source));
   const selectionRuntime = modules.filter(module => module.source.includes("Archived chat deletion is unavailable") && module.source.includes("selection:"));
-  return { providerTargets, uiTargets, runtimeTargets, managerTargets, selectionUi, selectionManager, selectionRuntime };
+  return { providerTargets, uiTargets, runtimeTargets, managerTargets, selectionUi, selectionManager, selectionRuntime, modules };
 }
 
 function patchRspackArchiveProviders(assetsDir, providerTargets, isCheck) {
@@ -1186,7 +1243,7 @@ function patchRspackArchivePlatform(platform, isCheck) {
     const mainSources = listBuildBundles().filter(bundle => bundle.platform === platform)
       .map(bundle => fs.readFileSync(bundle.path, "utf8"))
       .filter(source => source.includes("deleteArchivedThreads") || source.includes("missingRolloutRecovery"));
-    native = inspectSelectionArchiveDelete(artifacts.selectionUi[0], artifacts.selectionManager[0], artifacts.selectionRuntime[0], mainSources);
+    native = inspectSelectionArchiveDelete(artifacts.selectionUi[0], artifacts.selectionManager[0], artifacts.selectionRuntime[0], mainSources, artifacts.modules);
     if (!native) throw new Error("Rspack selection 归档删除跨进程链路未通过完整校验");
   } else {
     native = inspectRspackNativeArchiveDelete(artifacts);
@@ -1320,6 +1377,7 @@ if (require.main === module) main();
 
 module.exports = {
   inlineArchiveBatchLinked,
+  inspectSelectionManagerDeleteChain,
   inspectSelectionArchiveDelete,
   locateRspackArchiveArtifacts,
   analyzeArchivedListProviders,

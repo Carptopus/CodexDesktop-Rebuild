@@ -247,3 +247,80 @@ test("内联批处理使用服务按 host 取得的连接和原 selection", () =
   assert.equal(check(source.replace("getConnection(host)", "getConnection(otherHost)")), false);
   assert.equal(check(source.replace("this.appServerConnectionRegistry", "this.otherRegistry")), false);
 });
+
+test("selection 管理器跨模块绑定真实导出并只清理后端确认删除的 ID", async () => {
+  const { rspackModules } = require("./rspack-util");
+  const { inspectSelectionManagerDeleteChain } = require("./patch-archive-delete");
+  const managerSource = `var helper=n("archive-helper");
+    class Manager {
+      deleteArchivedConversations(selection) {
+        return helper.u({hostId:this.hostId,runtime:this.runtime,handleThreadDeletion:this.handleThreadDeletion.bind(this)},selection);
+      }
+    }`;
+  const helperSource = `n.d(t,{u:()=>remove});
+    async function remove(context,selection) {
+      const result=await context.runtime.deleteArchivedThreads(context.hostId,selection);
+      return context.handleThreadDeletion(result.deletedThreadIds),result;
+    }`;
+  const modules = (manager = managerSource, helper = helperSource) => rspackModules(
+    'export const __webpack_modules__={manager:function(e,t,n){' + manager +
+    '},"archive-helper":function(e,t,n){' + helper + '}};');
+  const check = (manager, helper) => {
+    const graph = modules(manager, helper);
+    return inspectSelectionManagerDeleteChain(graph[0], graph);
+  };
+  assert.equal(check(managerSource, helperSource), true);
+  for (const [from, to] of [
+    ['n("archive-helper")', 'other("archive-helper")'],
+    ['n("archive-helper")', 'n("missing-helper")'],
+    ['helper.u(', 'helper.other('],
+    ['hostId:this.hostId', 'hostId:this.otherHostId'],
+    ['runtime:this.runtime', 'runtime:this.otherRuntime'],
+    ['.bind(this)', '.bind(other)'],
+    ['},selection)', '},otherSelection)'],
+  ]) assert.equal(check(managerSource.replace(from, to), helperSource), false, from);
+  for (const [from, to] of [
+    ['n.d(t,', 'other.d(t,'],
+    ['{u:()=>remove}', '{u:()=>unrelated}'],
+    ['context.runtime.', 'context.other.'],
+    ['context.hostId,selection', 'otherHost,selection'],
+    ['context.hostId,selection', 'context.hostId,otherSelection'],
+    ['await context.runtime', 'context.runtime'],
+    ['result.deletedThreadIds', 'selection'],
+    ['result.deletedThreadIds', 'other.deletedThreadIds'],
+    ['context.handleThreadDeletion', 'other.handleThreadDeletion'],
+    [',result;', ',otherResult;'],
+    ['return context.handleThreadDeletion(result.deletedThreadIds),result;', 'return result;'],
+  ]) assert.equal(check(managerSource, helperSource.replace(from, to)), false, from);
+  const graph = modules();
+  assert.equal(inspectSelectionManagerDeleteChain(graph[0], [graph[0]]), false);
+  assert.equal(inspectSelectionManagerDeleteChain(graph[0], [...graph, graph[1]]), false);
+
+  const exported = {};
+  new Function("e", "t", "n", helperSource)({}, exported, {
+    d(target, definitions) {
+      for (const [name, getter] of Object.entries(definitions)) Object.defineProperty(target, name, { get: getter });
+    },
+  });
+  const Manager = new Function("n", managerSource + ";return Manager")(() => exported);
+  const instance = new Manager();
+  const selection = ["removed", "failed"];
+  const result = { deletedThreadIds: ["removed"], failures: [{ threadId: "failed" }] };
+  let finish;
+  const cleaned = [];
+  instance.hostId = "local";
+  instance.runtime = { deleteArchivedThreads(host, selected) {
+    assert.equal(host, "local");
+    assert.equal(selected, selection);
+    return new Promise(resolve => { finish = () => resolve(result); });
+  } };
+  instance.handleThreadDeletion = function(ids) { assert.equal(this, instance); cleaned.push(ids); };
+  const pending = instance.deleteArchivedConversations(selection);
+  assert.deepEqual(cleaned, []);
+  finish();
+  assert.equal(await pending, result);
+  assert.deepEqual(cleaned, [["removed"]]);
+  instance.runtime.deleteArchivedThreads = async () => { throw new Error("backend failed"); };
+  await assert.rejects(instance.deleteArchivedConversations(selection), /backend failed/);
+  assert.deepEqual(cleaned, [["removed"]]);
+});

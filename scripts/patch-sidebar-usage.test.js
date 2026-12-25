@@ -109,6 +109,60 @@ test("独立额度执行生成的原生菜单：替换图形、保留按钮和�
   assert.equal(state.reads, 0);
 });
 
+test("OWL 只替换额度按钮内部图形，保留原生点击和菜单，卸载时解绑 portal", () => {
+  const { patchOwlUsage } = require("./patch-sidebar-usage");
+  const sample = [
+    'function portal(child){const [el,ref]=(0,React.useState)(null);return {attach:ref,content:(0,DOM.createPortal)(child,el)}}',
+    'function label(item){return (0,jsx.jsx)(tips.Native,{content:item.tooltip,disabled:false,openDelay:250,side:"bottom",maxWidth:512})}',
+    'function host(input){const meta={sidebarInvite:true,source:"profile_menu",user:input.auth.userId,account_id:1,user_id:2,isCurrent:true,ambient:true};',
+    'const model={environment:{profile:input,intl:input.intl}};return (0,jsx.jsx)(View,{getInput:()=>({...model,collapsed:false})})}',
+    'function menu(e,t,n){const title="codex.ambientUsage.usageMenu.manageUsage",path="/settings/usage";',
+    'refs.bind(t,h,n),(t.cleanups??=[]).push(()=>slot&&refs.clear(slot.b,slot.a))}',
+    'let view=function({model,env},scope){const value=model.ambient_usage;render(scope,0,parent,value,button,null,end,value?[a,b,env]:void 0)};',
+    'function button(e,scope,args){let {2:env}=args,{description:d,label:l,reserveRemaining:r}=e;',
+    'if(!scope.el){const el=scope.el={"aria-expanded":false,"aria-describedby":d};events.on(el,"$oclick",event=>e.click(event.currentTarget));el.title=d??l}else{scope.el.title=d??l}',
+    'render(scope,1,scope.el,d,desc,null,a,args);render(scope,2,scope.el,r,ring,null,b,args);',
+    'render(scope,3,scope.el,r,icon,other,c,args);render(scope,4,parent,true,menu,null,end,args)}',
+  ].join("\n");
+  const { source } = patchOwlUsage(sample);
+  assert.equal(patchOwlUsage(source).status, "already-patched");
+  const displayed = [];
+  let current, clicked;
+  const ui = (type, props) => ({ type, props });
+  const sandbox = {
+    jsx: { jsx: ui, jsxs: ui }, View: "sidebar",
+    React: { useState: () => [current, el => { current = el; }] },
+    DOM: { createPortal: (child, el) => ({ child, el }) },
+    refs: { bind: (_, ref, el) => ref(el), clear: ref => ref(null) },
+    events: { on: (el, key, fn) => { el[key] = fn; } },
+    a: 1, b: 2, c: 3, desc: "description", ring: "ring", icon: "icon", other: "fallback", parent: {}, end: {},
+    render: (_, index, el, condition, yes, no) => { displayed[index] = condition ? yes : no; },
+  };
+  vm.runInNewContext(source.slice(source.indexOf("\n")), sandbox);
+  const profile = { authMethod: "chatgpt", auth: { userId: "user" } };
+  const input = () => sandbox.host(profile).props.children[0].props.getInput();
+  const scope = {}, event = { label: "usage", reserveRemaining: true, description: "usage", click: el => { clicked = el; } };
+  const draw = () => sandbox.button(event, scope, [null, null, input().environment]);
+  draw();
+  draw();
+  assert.equal(current, scope.el);
+  assert.equal(scope.el.title, undefined);
+  assert.equal(displayed[1], "description");
+  assert.equal(displayed[2], null);
+  assert.equal(displayed[3], null);
+  assert.equal(displayed[4], sandbox.menu);
+  scope.el.$oclick({ currentTarget: scope.el });
+  assert.equal(clicked, scope.el);
+  assert.equal(sandbox.host(profile).props.children[1].el, scope.el);
+  assert.equal(scope.cleanups.length, 1);
+  scope.cleanups[0]();
+  assert.equal(current, null);
+  for (const broken of [sample.replace("a,b,env", "a,b,model"), sample.replace("true,menu", "true,other"),
+    source.replace("__usagePortal.content", "null"), source.replace(MENU_MARKER, "")]) {
+    assert.throws(() => patchOwlUsage(broken));
+  }
+});
+
 test("独立额度补丁幂等，缺少原生触发关系或标记时拒绝应用", () => {
   const patched = patchUsageMenuSource(SOURCE, context);
   assert.equal(patchUsageMenuSource(patched.source).status, "already-patched");

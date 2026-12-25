@@ -583,7 +583,8 @@ async function verifyRspackFrontend(assets) {
   verifyHidden(index.copies(pet.MARKER, "Pet"), index.copies(invite.MARKER, "邀请"));
 
   const target = await sidebar.findRspackSidebarTarget(index.assets);
-  assert.ok(target.usageAtomExpression);
+  if (target.owl) assert.ok(target.source.includes(sidebar.MENU_MARKER), "OWL 额度入口必须已应用补丁");
+  else assert.ok(target.usageAtomExpression);
   const output = verifySidebarWithExistingSmoke(index.assets);
   return {
     passed: true,
@@ -593,7 +594,7 @@ async function verifyRspackFrontend(assets) {
     nativeAppearanceRow: true,
     dialogHeightPreserved: true,
     sidebarUsage: output,
-    sharedUsageAtom: target.usageAtomExpression,
+    sharedUsageAtom: target.owl ? "environment.profile.ambient.usage" : target.usageAtomExpression,
   };
 }
 

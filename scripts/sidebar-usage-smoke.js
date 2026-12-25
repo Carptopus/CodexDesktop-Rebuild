@@ -9,7 +9,7 @@ const { parse } = require("acorn");
 const { key, literal, nodes, unique } = require("./patch-ast-util");
 const { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
   findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
-  isSidebarSignature, patchSource } = require("./patch-sidebar-usage");
+  isSidebarSignature, patchSource, patchOwlUsage } = require("./patch-sidebar-usage");
 const { isRspackFrontend, moduleImports } = require("./rspack-util");
 const props = node => Object.fromEntries((node?.properties ?? [])
   .filter(property => property.type === "Property" && !property.computed)
@@ -31,6 +31,50 @@ function Profile(input){
  let result;return result=(0,ui.jsx)("footer",{children:footer}),result;
 }`;
 
+async function verifyOwlUsage(source, rendererUrl) {
+  const patched = patchOwlUsage(source);
+  assert.equal(patchOwlUsage(patched.source).status, "already-patched");
+  const ast = parse(patched.source, { ecmaVersion: "latest", sourceType: "module" });
+  const text = node => patched.source.slice(node.start, node.end);
+  const component = unique(ast.body.filter(node => node.id?.name === COMPONENT), "OWL 圆环组件");
+  const render = unique(nodes(component, node => node.type === "CallExpression" &&
+    node.callee.name === RENDER), "圆环渲染调用");
+  const { jsx, tooltip } = props(render.arguments[0]);
+  const hook = unique(nodes(component, node => node.type === "MemberExpression" &&
+    key(node.property) === "useState"), "倒计时状态");
+  const now = Date.now(), state = { now: now - 60000 };
+  const element = (type, props) => ({ type, props });
+  const context = {
+    [RENDER]: (await import(rendererUrl)).renderSidebarUsage,
+    [jsx.name]: { jsx: element, jsxs: element },
+    [tooltip.object.name]: { [tooltip.property.name]: "Tooltip" },
+    [hook.object.name]: { useState: () => [state.now, value => { state.now = value; }] },
+  };
+  const draw = vm.runInNewContext("(" + text(component) + ")", context);
+  const usage = { account_id: "a", user_id: "u", rate_limit: {
+    primary_window: { used_percent: 27, limit_window_seconds: 604800, reset_at: now / 1000 + 120 },
+    secondary_window: { used_percent: 5, limit_window_seconds: 18000 },
+  } };
+  const profile = { authMethod: "chatgpt", auth: { accountId: "a", userId: "u" }, ambient: { usage } };
+  const env = { profile, intl: { locale: "en-US", formatNumber: String,
+    formatMessage: ({ defaultMessage }, values) => defaultMessage.replace(/\{(\w+)\}/g, (_, name) => values[name]) } };
+  const tip = draw({ env });
+  assert.equal(tip.type, "Tooltip");
+  assert.equal(tip.props.openDelay, 100);
+  assert.equal(tip.props.children.type, "span");
+  const ring = () => draw({ env }).props.children.props.children.props;
+  assert.equal(ring()["aria-label"], "Usage remaining: 73%");
+  assert.match(tip.props.content.props.children, /Weekly: 73%.*3m/);
+  tip.props.onOpenChange(true);
+  assert.match(draw({ env }).props.content.props.children, /Weekly: 73%.*2m/);
+  usage.rate_limit.secondary_window.used_percent = 90;
+  assert.equal(ring()["aria-label"], "Usage remaining: 10%");
+  profile.auth.userId = "other";
+  assert.equal(ring()["aria-label"], "Usage remaining: —");
+  profile.authMethod = "apikey";
+  assert.equal(draw({ env }), null);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let source = fixture, relatedSources = [], rendererPath = path.join(__dirname, "runtime/sidebar-usage.mjs"), origin = "内置功能样本";
@@ -40,7 +84,8 @@ async function main() {
     const assets = path.resolve(args[1]);
     const sidebar = isRspackFrontend(assets) ? findRspackSidebarTarget(assets) : findSidebarTarget(assets);
     const target = sidebar.usageAtomExpression ? findRspackUsageTarget(assets) : sidebar;
-    if (sidebar.usageAtomExpression) rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
+    if (sidebar.owl) rspack = sidebar;
+    else if (sidebar.usageAtomExpression) rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
     source = target.source;
     if (!rspack && !source.includes("/wham/usage")) {
       const initial = unique(fs.readdirSync(assets).filter(name => /^app-initial-[^/\\]+\.js$/.test(name)), "共享账户额度 Bundle");
@@ -63,8 +108,12 @@ async function main() {
       .filter(file => /^webview[/\\]assets[/\\].*\.js$/.test(file)),
       readFile: readEntry };
     if (isRspackFrontend(virtual)) {
-      const sidebar = findRspackSidebarTarget(virtual), target = findRspackUsageTarget(virtual);
-      rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
+      const sidebar = findRspackSidebarTarget(virtual);
+      if (sidebar.owl) rspack = sidebar;
+      else {
+        const target = findRspackUsageTarget(virtual);
+        rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
+      }
       source = rspack.source;
       origin = `${archive}:${rspack.file}#${rspack.id}`;
       if (args[0] === "--asar") {
@@ -93,6 +142,12 @@ async function main() {
     }
     }
   } else assert.equal(args.length, 0, "用法：node scripts/sidebar-usage-smoke.js [--assets PATH | --asar PATH | --source-asar PATH]");
+  if (rspack?.owl) {
+    if (source.includes(MARKER)) assert.ok(rspack.chunkSource.includes(`from "../${MODULE}"`));
+    await verifyOwlUsage(source, rendererUrl);
+    console.log(`[ok] ${origin} OWL 原生额度按钮、账户隔离与悬停倒计时`);
+    return;
+  }
   if (relatedSources.length && !source.includes(MARKER)) {
     const sourceAst = parse(source, { ecmaVersion: "latest", sourceType: "module" });
     const linkedImport = unique(sourceAst.body.filter(node => node.type === "ImportDeclaration" &&

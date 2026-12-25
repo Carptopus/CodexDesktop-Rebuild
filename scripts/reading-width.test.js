@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
 const { parse } = require("acorn");
 const { nodes, unique } = require("./patch-ast-util");
-const { findFrontendModules, moduleExports, moduleImports } = require("./rspack-util");
+const { findFrontendModules, moduleExports, moduleImports, replaceFrontendModule } = require("./rspack-util");
 const { findRspackDialogTarget, patchDialogs, patchSettings } = require("./patch-reading-layout");
 
 async function readingModule() {
@@ -199,6 +199,39 @@ test("26.1215 直接成员语言 Hook 保持调用上下文并生成外观入口
   assert.equal(args[3].locale, "zh-CN");
 });
 
+function dynamicColorSettingsSource() {
+  return settingsSource().split("function Font()")[0].replace(
+    "children:[null]", 'children:[colors.map(color=>(0,e.jsx)(L.GC,{entry:prefs.appearance[color.role],anchored:true,size:"compact",control:color.ariaLabel},color.role))]',
+  ).replace("return(0,e.jsx)(Card", 'const intl=x.A();const colors=[{role:"accent",ariaLabel:intl.formatMessage({id:"accent"})},{role:"surface"},{role:"ink"}];return(0,e.jsx)(Card');
+}
+
+test("26.1218 动态颜色配置表保留原生行及本地 entry 标题契约", () => {
+  const patched = patchSettings(dynamicColorSettingsSource());
+  assert.equal(patchSettings(patched), patched);
+  const NativeRow = function NativeRow() {};
+  const ui = { jsx: (type, props) => ({ type, props }) };
+  const react = {};
+  const args = executeGeneratedSettings(patched, {
+    L: { GC: NativeRow }, e: ui, r: react, x: { A: () => ({ locale: "zh-CN" }) },
+  });
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(args[3].locale, "zh-CN");
+  const row = args[2]({ label: "正文宽度", control: 42 });
+  assert.equal(row.type, NativeRow);
+  assert.equal(row.props.entry.title.localizedText, "正文宽度");
+  assert.equal(row.props.anchored, false);
+  assert.equal(row.props.control, 42);
+});
+
+test("动态设置行的配置表或 entry 绑定漂移时明确失败", () => {
+  for (const source of [
+    dynamicColorSettingsSource().replace('role:"ink"', 'role:"unknown"'),
+    dynamicColorSettingsSource().replace("[color.role]", "[other.role]"),
+    dynamicColorSettingsSource().replace('size:"compact"', 'size:"large"'),
+  ]) assert.throws(() => patchSettings(source), /原生外观设置行 数量异常（0）/);
+});
+
 function executeDialogSizeRenderer(source) {
   const names = ["default", "narrow", "feature", "compact", "wide", "xwide", "xxwide", "editor"];
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
@@ -362,4 +395,61 @@ test("26.1215 真实外观模块接受直接成员语言 Hook 并执行生成设
   assert.equal(new Set([settings.file, dialog.file, ...entries.map(entry => entry.file)]).size,
     2 + new Set(entries.map(entry => entry.file)).size);
   assert.equal(crypto.createHash("sha256").update(fs.readFileSync(settings.file)).digest("hex"), fileHash);
+});
+
+test("26.1218 真实动态外观行保持渲染契约且单双主题只挂载一次", {
+  skip: !process.env.CODEX_REBUILD_1218_READING_EVIDENCE && "未提供 26.1218 webview 资源目录",
+}, () => {
+  const evidence = process.env.CODEX_REBUILD_1218_READING_EVIDENCE;
+  const settings = unique(findFrontendModules(evidence, {
+    all: ["settings.appearance.visualStyle", "chatgptAccentPicker.ChatGptAccentPicker.updateError"],
+  }), "26.1218 外观模块");
+  assert.equal(settings.id, "Ytra");
+  assert.equal(path.basename(settings.file), "950469.01942da596.js");
+  const hash = () => crypto.createHash("sha256").update(fs.readFileSync(settings.file)).digest("hex");
+  assert.equal(hash(), "cc4be64bab2a37e2dfa44b0c7b14b697c4e1d19b9e13c9982c14b8f36b5362c4");
+  const patched = patchSettings(settings.source);
+  assert.equal(patchSettings(patched), patched);
+  const react = {};
+  const ui = { jsx: (type, props) => ({ type, props }) };
+  const NativeRow = function NativeRow() {};
+  let context;
+  const m = { w() { context = this; return { locale: "zh-CN" }; } };
+  const args = executeGeneratedSettings(patched, { h: react, a: ui, O: { G: NativeRow }, m });
+  assert.equal(context, m);
+  assert.equal(args[0], react);
+  assert.equal(args[1], ui);
+  assert.equal(args[3].locale, "zh-CN");
+  const row = args[2]({ label: "正文宽度", control: 42 });
+  assert.equal(row.type, NativeRow);
+  assert.equal(row.props.entry.title.localizedText, "正文宽度");
+  assert.equal(row.props.anchored, false);
+  assert.equal(row.props.control, 42);
+
+  const ast = parse(patched, { ecmaVersion: "latest", sourceType: "module" });
+  const call = unique(nodes(ast, node => node.type === "CallExpression"
+    && node.arguments[0]?.name === "__CodexRebuildReadingWidth"), "阅读设置挂载");
+  const guard = nodes(ast, node => node.type === "LogicalExpression"
+    && node.start <= call.start && node.end >= call.end).sort((left, right) => left.start - right.start)[0];
+  const mount = new Function("C", "_", "M", "a", "__CodexRebuildReadingWidth",
+    `return ${patched.slice(guard.start, guard.end)}`);
+  for (const section of ["visual", "advanced"]) {
+    for (const variants of [["light"], ["dark"], ["light", "dark"]]) {
+      const mounted = variants.filter(variant => mount(section, variants.length > 1, variant, ui, NativeRow));
+      assert.equal(mounted.length, section === "visual" ? 1 : 0);
+    }
+  }
+  const importLine = 'import {renderReadingWidth as __renderCodexReadingWidth} from "./codex-rebuild-reading-width.js";';
+  const chunk = replaceFrontendModule(settings, patched.replace(importLine, "/* codex-rebuild-reading-width.js */"),
+    [importLine.replace("./codex", "../codex")]);
+  parse(chunk, { ecmaVersion: "latest", sourceType: "module" });
+  const entries = findFrontendModules(evidence, {
+    all: ["thread-content-responsive-max-width"],
+    any: ["@container/app-shell-main-content", "@max-thread-expanded/app-shell-main-content:"],
+  });
+  assert.deepEqual(entries.map(entry => entry.id).sort(), ["lVuL", "nJ1j"]);
+  assert.equal(new Set(entries.map(entry => entry.file)).size, 1);
+  parse(replaceFrontendModule(entries[0], entries[0].source, ['import "../codex-rebuild-reading-width.js";']),
+    { ecmaVersion: "latest", sourceType: "module" });
+  assert.equal(hash(), "cc4be64bab2a37e2dfa44b0c7b14b697c4e1d19b9e13c9982c14b8f36b5362c4");
 });

@@ -177,6 +177,30 @@ function patchSettings(source) {
     if (properties.entry?.type === "MemberExpression" && key(properties.entry.property) === entryName
       && properties.control && (fonts.length ? properties.description : literal(properties.size) === "compact")) rows.push(node);
   });
+  // 新版颜色行由 accent/surface/ink 配置表动态渲染，确认表与 map 回调后复用原生行。
+  if (!rows.length && !fonts.length) {
+    walk(rowContext, node => {
+      if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression"
+        || key(node.callee.property) !== "map" || node.callee.object.type !== "Identifier") return;
+      const callback = node.arguments[0];
+      if (callback?.type !== "ArrowFunctionExpression" || callback.params.length !== 1
+        || callback.params[0].type !== "Identifier" || callback.body.type !== "CallExpression") return;
+      const declarations = nodes(rowContext, item => item.type === "VariableDeclarator"
+        && item.id?.name === node.callee.object.name && item.init?.type === "ArrayExpression");
+      if (declarations.length !== 1) return;
+      const roles = declarations[0].init.elements.map(item => item?.type === "ObjectExpression"
+        ? literal(item.properties.find(prop => key(prop.key) === "role")?.value) : null);
+      if (roles.length !== 3 || !["accent", "surface", "ink"].every(role => roles.includes(role))) return;
+      const call = callback.body;
+      if (call.arguments[1]?.type !== "ObjectExpression") return;
+      const props = Object.fromEntries(call.arguments[1].properties.map(prop => [key(prop.key), prop.value]));
+      const entry = props.entry;
+      if (entry?.type === "MemberExpression" && entry.computed && entry.object.type === "MemberExpression"
+        && entry.property.type === "MemberExpression" && entry.property.object.name === callback.params[0].name
+        && key(entry.property.property) === "role" && props.anchored && props.control
+        && literal(props.size) === "compact") rows.push(call);
+    });
+  }
   const rowCall = unique(rows, "原生外观设置行");
   const row = source.slice(rowCall.arguments[0].start, rowCall.arguments[0].end);
   // 从原生设置组件的 formatMessage 接收者，反向识别 useIntl 调用。
