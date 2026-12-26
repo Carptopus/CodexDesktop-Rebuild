@@ -16,7 +16,8 @@ const fs = require("fs");
 const path = require("path");
 const { execSync, execFileSync } = require("child_process");
 const { findUpstreamCodex, getCodexBinarySource } = require("./codex-binary-policy");
-const { validateWindowsPackage } = require("./sync-upstream");
+const { resolveSyncDirectory, validateWindowsPackage } = require("./sync-upstream");
+const { validateSource } = require("./windows-artifacts");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SRC_DIR = path.join(PROJECT_ROOT, "src");
@@ -176,6 +177,35 @@ function packAsar(asarDir, asarPath, extraArgs = []) {
   });
 }
 
+/** 保留官方双 ASAR 边界；规范源码中的 webview/ 仅供补丁共用。 */
+async function repackWindowsAsars(asarDir, resourcesDir) {
+  const { createPackageWithOptions } = require("@electron/asar");
+  const splitWebview = fs.existsSync(path.join(resourcesDir, "webview.asar"));
+  const webviewDir = path.join(asarDir, "webview");
+  if (splitWebview && !fs.existsSync(path.join(webviewDir, "index.html"))) {
+    throw new Error("Split webview.asar requires normalized webview/index.html");
+  }
+  const names = splitWebview ? ["app.asar", "webview.asar"] : ["app.asar"];
+  const archives = names.map((name) => ({
+    name,
+    oldHash: computeAsarHeaderHash(path.join(resourcesDir, name)),
+  }));
+  for (const archive of archives) {
+    const destination = path.join(resourcesDir, archive.name);
+    clearExistingAsarUnpacked(destination);
+    const options = archive.name === "app.asar"
+      ? {
+        unpackDir: "{node_modules/better-sqlite3,node_modules/node-pty,node_modules/@worklouder}",
+        ...(splitWebview ? { globOptions: { ignore: [webviewDir.split(path.sep).join("/") + "{,/**}"] } } : {}),
+      }
+      : { pattern: "/webview{,/**/*}" };
+    await createPackageWithOptions(asarDir, destination, options);
+    archive.newHash = computeAsarHeaderHash(destination);
+    console.log(`   [asar pack] ${archive.name}: ${archive.newHash.slice(0, 16)}...`);
+  }
+  return archives;
+}
+
 function isRetryableHdiutilError(error) {
   const output = [error?.message, error?.stdout, error?.stderr]
     .filter(Boolean)
@@ -232,7 +262,7 @@ function buildMac(platform) {
   }
 
   // 1. Find the .app in the ZIP extract cache
-  const tempDir = path.join(require("os").tmpdir(), "codex-sync");
+  const tempDir = resolveSyncDirectory();
   const variant = platform === "mac-arm64" ? "arm64" : "x64";
   const extractDir = path.join(tempDir, `${variant}-extract`);
 
@@ -304,7 +334,7 @@ function buildMac(platform) {
 
 // ─── Windows build ──────────────────────────────────────────────
 
-function buildWin(platform) {
+async function buildWin(platform, { deferZip = false } = {}) {
   const platformDir = path.join(SRC_DIR, platform);
   const asarDir = path.join(platformDir, "_asar");
 
@@ -314,7 +344,7 @@ function buildWin(platform) {
   }
 
   // Windows: use the MSIX extract cache
-  const tempDir = path.join(require("os").tmpdir(), "codex-sync");
+  const tempDir = resolveSyncDirectory();
   const extractDir = path.join(tempDir, "win-extract");
   const appDir = path.join(extractDir, "app");
 
@@ -329,8 +359,12 @@ function buildWin(platform) {
 
   // 即使绕过同步步骤，也禁止将旧的 ARM64 缓存打包成 x64 产物。
   try {
+    const sourcePath = path.join(extractDir, "verified-windows-source.json");
+    const expected = process.env.CODEX_REQUIRE_PINNED_SOURCE === "1"
+      ? validateSource(JSON.parse(fs.readFileSync(sourcePath, "utf8")))
+      : { architecture: "x64" };
     const identity = validateWindowsPackage(extractDir, {
-      architecture: "x64",
+      ...expected,
     });
     console.log(`   [verify] MSIX ${identity.architecture}, version ${identity.version}`);
   } catch (e) {
@@ -350,30 +384,19 @@ function buildWin(platform) {
   // 外置插件与 CUA 运行时不在 ASAR 内，需显式带入补丁后的规范副本。
   overlayPatchedExternalResources(platformDir, resourcesDir);
 
-  // Compute old ASAR header hash (before repack)
-  const asarPath = path.join(resourcesDir, "app.asar");
-  const oldHash = computeAsarHeaderHash(asarPath);
-  console.log(`   [integrity] old hash: ${oldHash.slice(0, 16)}...`);
-
-  // Repack patched ASAR
-  console.log("   [asar pack] _asar/ -> app.asar");
-  clearExistingAsarUnpacked(asarPath);
-  packAsar(asarDir, asarPath, [
-    "--unpack-dir", "{node_modules/better-sqlite3,node_modules/node-pty,node_modules/@worklouder}",
-  ]);
-
-  // Compute new hash and patch exe
-  const newHash = computeAsarHeaderHash(asarPath);
-  console.log(`   [integrity] new hash: ${newHash.slice(0, 16)}...`);
-
-  if (oldHash !== newHash) {
-    patchWindowsAsarIntegrity(outApp, oldHash, newHash);
+  const archives = await repackWindowsAsars(asarDir, resourcesDir);
+  for (const { name, oldHash, newHash } of archives) {
+    if (oldHash !== newHash) {
+      patchWindowsAsarIntegrity(outApp, oldHash, newHash, { required: archives.length === 2, name });
+    }
   }
 
   ensureWindowsPortableLauncher(outApp);
 
   // 保留上游 Windows CLI，使 app-server、code-mode host 与本地工具运行时版本一致。
   keepUpstreamCodex(platform, resourcesDir, "codex.exe");
+
+  if (deferZip) { console.log("   [verify] ZIP deferred until real Windows runtime checks pass"); return; }
 
   // Create ZIP
   const version = getVersion(asarDir);
@@ -397,6 +420,9 @@ function computeAsarHeaderHash(asarPath) {
 }
 
 function patchExeHash(exePath, oldHash, newHash) {
+  if (![oldHash, newHash].every((hash) => /^[a-f0-9]{64}$/.test(hash))) {
+    throw new Error("Invalid SHA256 ASAR header hash");
+  }
   const buf = fs.readFileSync(exePath);
   const oldBuf = Buffer.from(oldHash, "ascii");
   const idx = buf.indexOf(oldBuf);
@@ -404,13 +430,19 @@ function patchExeHash(exePath, oldHash, newHash) {
     console.log("   [!] old hash not found in exe");
     return false;
   }
+  if (buf.indexOf(oldBuf, idx + oldBuf.length) !== -1) {
+    throw new Error(`Ambiguous ASAR integrity hash in ${path.basename(exePath)}`);
+  }
   Buffer.from(newHash, "ascii").copy(buf, idx);
   fs.writeFileSync(exePath, buf);
+  if (!fs.readFileSync(exePath).subarray(idx, idx + 64).equals(Buffer.from(newHash, "ascii"))) {
+    throw new Error(`ASAR integrity write verification failed: ${exePath}`);
+  }
   console.log(`   [integrity] exe hash patched at offset ${idx}`);
   return true;
 }
 
-function patchWindowsAsarIntegrity(appDir, oldHash, newHash) {
+function patchWindowsAsarIntegrity(appDir, oldHash, newHash, { required = false, name = "ASAR" } = {}) {
   // 新版 Owl 把 Electron ASAR 哈希嵌入 ChatGPT.exe；旧版运行时则使用 Codex.exe。
   // 根据实际嵌入内容选择目标，避免仅凭运行时标记作出错误假设。
   const executableNames = isOwlRuntime(appDir)
@@ -428,6 +460,7 @@ function patchWindowsAsarIntegrity(appDir, oldHash, newHash) {
     return exePath;
   }
 
+  if (required) throw new Error(`Embedded ${name} header hash not found in Windows runtime executables`);
   console.log("   [integrity] no embedded ASAR header hash found in Windows runtime executables");
   return null;
 }
@@ -518,7 +551,7 @@ function getVersion(asarDir) {
 
 // ─── Main ───────────────────────────────────────────────────────
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   const platIdx = args.indexOf("--platform");
   const platform = platIdx !== -1 ? args[platIdx + 1] : null;
@@ -534,21 +567,26 @@ function main() {
   if (platform.startsWith("mac")) {
     buildMac(platform);
   } else {
-    buildWin(platform);
+    await buildWin(platform, { deferZip: args.includes("--defer-zip") });
   }
 }
 
-if (require.main === module) main();
+if (require.main === module) main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
 module.exports = {
   assertWindowsPortableRuntime,
   computeAsarHeaderHash,
   createDmg,
+  createZip,
   ensureWindowsPortableLauncher,
   isOwlRuntime,
   isRetryableHdiutilError,
   keepUpstreamCodex,
   overlayPatchedExternalResources,
+  repackWindowsAsars,
   patchExeHash,
   patchWindowsAsarIntegrity,
 };

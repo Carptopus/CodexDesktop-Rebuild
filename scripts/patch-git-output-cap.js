@@ -21,8 +21,8 @@
  * 任务报错但应用不死。
  *
  * 锚点：`maxOutputBytes:<变量>,collectOutput:<变量>=!0`（每个 bundle 内唯一）。
- * 同一 git 执行器还以副本形式打进了 src-*.js（其他进程用的共享库），
- * 一并覆盖；无锚点的 src-*.js 自动跳过。
+ * 同一 git 执行器可能被复制到 worker、src 或 early-bootstrap 共享 chunk；
+ * 按参数解构结构逐份定位，不以文件名或跨 bundle 唯一性筛选。
  * 幂等：已含默认值即跳过。写入前 acorn 校验。
  *
  * Usage:
@@ -30,15 +30,47 @@
  *   node scripts/patch-git-output-cap.js --check      # 试运行，只报告
  */
 const fs = require("fs");
-const path = require("path");
 const acorn = require("acorn");
-const { relPath, SRC_DIR } = require("./patch-util");
+const { listBuildBundles, relPath } = require("./patch-util");
 
 const CAP_BYTES = 33554432;
 const ANCHOR_OLD_RE =
   /maxOutputBytes:([A-Z_$a-z][\w$]*),collectOutput:([A-Z_$a-z][\w$]*)=!0/g;
 const ANCHOR_NEW_RE =
   /maxOutputBytes:([A-Z_$a-z][\w$]*)=33554432,collectOutput:([A-Z_$a-z][\w$]*)=!0/g;
+
+function parseAst(code) {
+  try {
+    return acorn.parse(code, { ecmaVersion: "latest", sourceType: "script" });
+  } catch {
+    return acorn.parse(code, { ecmaVersion: "latest", sourceType: "module" });
+  }
+}
+
+function hasGitExecutor(source) {
+  if (!source.includes("maxOutputBytes")
+    || !source.includes("collectOutput")
+    || !source.includes("outputLimitExceeded")) return false;
+  const ast = parseAst(source);
+  let found = false;
+  function visit(node) {
+    if (!node?.type || found) return;
+    if (node.type === "ObjectPattern") {
+      const keys = node.properties.map((property) =>
+        property.key?.name ?? property.key?.value);
+      if (keys.includes("maxOutputBytes") && keys.includes("collectOutput")) {
+        found = true;
+        return;
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value?.type) visit(value);
+    }
+  }
+  visit(ast);
+  return found;
+}
 
 function parseOk(code) {
   try {
@@ -93,24 +125,13 @@ function main() {
     ["mac-arm64", "mac-x64", "win"].includes(a),
   );
 
-  // locateBundles 对同一 pattern 只返回一个文件，这里需要目录下全部
-  // worker.js 与 src-*.js（git 执行器以副本形式存在于多个 bundle）。
-  const PLATFORMS = platform
-    ? [platform]
-    : ["mac-arm64", "mac-x64", "win"];
-  const bundles = [];
-  for (const plat of PLATFORMS) {
-    const d = path.join(SRC_DIR, plat, "_asar", ".vite", "build");
-    if (!fs.existsSync(d)) continue;
-    for (const f of fs.readdirSync(d)) {
-      if (f === "worker.js" || /^src-.*\.js$/.test(f)) {
-        bundles.push({ platform: plat, path: path.join(d, f) });
-      }
-    }
-  }
+  // git 执行器允许在多个共享 chunk 中重复出现，不能套用每平台唯一定位器。
+  const bundles = listBuildBundles(platform)
+    .filter((bundle) => hasGitExecutor(fs.readFileSync(bundle.path, "utf8")));
 
   if (bundles.length === 0) {
-    console.log("  [skip] no target bundles found");
+    console.log("  [x] no Git executor bundle found");
+    process.exitCode = 1;
     return;
   }
 
@@ -125,7 +146,8 @@ function main() {
       continue;
     }
     if (result.status === "not-applicable") {
-      console.log(`  [--] ${relPath(bundle.path)}: no git executor here, skipping`);
+      console.log(`  [x] ${relPath(bundle.path)}: located Git executor no longer has a patchable anchor`);
+      failed++;
       continue;
     }
     if (result.status === "unexpected-shape") {
@@ -170,4 +192,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { ANCHOR_NEW_RE, ANCHOR_OLD_RE, CAP_BYTES, patchSource };
+module.exports = { ANCHOR_NEW_RE, ANCHOR_OLD_RE, CAP_BYTES, hasGitExecutor, patchSource };
