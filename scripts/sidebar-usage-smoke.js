@@ -8,7 +8,7 @@ const { pathToFileURL } = require("node:url");
 const { parse } = require("acorn");
 const { key, literal, nodes, unique } = require("./patch-ast-util");
 const { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
-  findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
+  findUsageTargets, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
   isSidebarSignature, patchSource, patchOwlUsage } = require("./patch-sidebar-usage");
 const { isRspackFrontend, moduleImports } = require("./rspack-util");
 const props = node => Object.fromEntries((node?.properties ?? [])
@@ -80,12 +80,21 @@ async function main() {
   let source = fixture, relatedSources = [], rendererPath = path.join(__dirname, "runtime/sidebar-usage.mjs"), origin = "内置功能样本";
   let rendererUrl = pathToFileURL(rendererPath).href;
   let rspack;
+  function loadRspack(directory) {
+    const { sidebar, react, owl } = findUsageTargets(directory);
+    if (args[0] !== "--source-asar") {
+      for (const [label, target] of [["React", react], ["OWL", owl]]) {
+        if (!target) continue;
+        assert.ok(target.source.includes(MENU_MARKER), `${label} 额度入口缺少补丁`);
+        assert.ok(target.chunkSource.includes(`from "../${MODULE}"`), `${label} 分块缺少额度渲染器`);
+      }
+    }
+    return { ...react, sidebar, owl, usageContext: rspackUsageContext(sidebar, react) };
+  }
   if (args[0] === "--assets" && args.length === 2) {
     const assets = path.resolve(args[1]);
-    const sidebar = isRspackFrontend(assets) ? findRspackSidebarTarget(assets) : findSidebarTarget(assets);
-    const target = sidebar.usageAtomExpression ? findRspackUsageTarget(assets) : sidebar;
-    if (sidebar.owl) rspack = sidebar;
-    else if (sidebar.usageAtomExpression) rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
+    if (isRspackFrontend(assets)) rspack = loadRspack(assets);
+    const target = rspack ?? findSidebarTarget(assets);
     source = target.source;
     if (!rspack && !source.includes("/wham/usage")) {
       const initial = unique(fs.readdirSync(assets).filter(name => /^app-initial-[^/\\]+\.js$/.test(name)), "共享账户额度 Bundle");
@@ -108,17 +117,10 @@ async function main() {
       .filter(file => /^webview[/\\]assets[/\\].*\.js$/.test(file)),
       readFile: readEntry };
     if (isRspackFrontend(virtual)) {
-      const sidebar = findRspackSidebarTarget(virtual);
-      if (sidebar.owl) rspack = sidebar;
-      else {
-        const target = findRspackUsageTarget(virtual);
-        rspack = { ...target, usageContext: rspackUsageContext(sidebar, target), sidebar };
-      }
+      rspack = loadRspack(virtual);
       source = rspack.source;
       origin = `${archive}:${rspack.file}#${rspack.id}`;
       if (args[0] === "--asar") {
-        assert.ok(source.includes(MENU_MARKER), "成品 ASAR 必须已包含独立额度菜单补丁");
-        assert.ok(rspack.chunkSource.includes(`from "../${MODULE}"`), "真实分块必须导入根目录渲染模块");
         const embedded = readEntry(path.join("webview", "assets", MODULE));
         assert.equal(embedded.replace(/\r\n/g, "\n"), fs.readFileSync(rendererPath, "utf8").replace(/\r\n/g, "\n"));
         rendererUrl = `data:text/javascript;base64,${Buffer.from(embedded).toString("base64")}`;
@@ -143,10 +145,8 @@ async function main() {
     }
   } else assert.equal(args.length, 0, "用法：node scripts/sidebar-usage-smoke.js [--assets PATH | --asar PATH | --source-asar PATH]");
   if (rspack?.owl) {
-    if (source.includes(MARKER)) assert.ok(rspack.chunkSource.includes(`from "../${MODULE}"`));
-    await verifyOwlUsage(source, rendererUrl);
-    console.log(`[ok] ${origin} OWL 原生额度按钮、账户隔离与悬停倒计时`);
-    return;
+    await verifyOwlUsage(rspack.owl.source, rendererUrl);
+    console.log(`[ok] ${rspack.owl.file}#${rspack.owl.id} OWL 原生额度按钮、账户隔离与悬停倒计时`);
   }
   if (relatedSources.length && !source.includes(MARKER)) {
     const sourceAst = parse(source, { ecmaVersion: "latest", sourceType: "module" });

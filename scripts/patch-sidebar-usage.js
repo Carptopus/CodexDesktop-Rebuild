@@ -50,16 +50,15 @@ function findRspackModuleCopies(directory, id) {
 }
 
 function findRspackSidebarTarget(directory) {
-  const owl = findFrontendModules(directory, {
-    all: ["codex.ambientUsage.usageMenu.manageUsage", "reserveRemaining", "ambient_usage", "hideUsage", "sidebarInvite"],
-  });
-  if (owl.length) return { ...unique(owl, "OWL 侧栏额度模块"), owl: true };
   const target = unique(findFrontendModules(directory, {
-    all: ["codex.profileFooter.settingsFallback", "codex.profileFooter.loadingProfile", "sidebarFooter", "hideUsage"],
-    test: isSidebarSignature,
+    all: ["codex.profileFooter.settingsFallback", "hideUsage"],
+    test: source => isSidebarSignature(source) ||
+      ["profile_subtext", "sidebarWidth:", "ambientSubtext:", "profileIdentity:"].every(key => source.includes(key)),
   }), "头像侧栏模块");
   const ast = parse(target.source, { ecmaVersion: "latest" });
-  const footer = unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
+  // 26.1218 将账户数据移入独立 Hook。React 菜单与 OWL 壳层同时存在，运行时才选择。
+  const split = !isSidebarSignature(target.source);
+  const footer = split ? ast : unique(ast.body.filter(node => node.type === "FunctionDeclaration" &&
     contains(target.source, node, "codex.profileFooter.settingsFallback")), "头像函数");
   const subscription = unique(nodes(footer, node => node.type === "CallExpression" &&
     node.arguments.length === 2 && node.arguments[0]?.type === "ConditionalExpression" &&
@@ -96,7 +95,7 @@ function findRspackSidebarTarget(directory) {
       !nodes(factory, node => node.type === "CallExpression" && node.callee.name === fetch.id.name).length) {
     throw new Error("原生自动查询与官方额度请求关系未知");
   }
-  return { ...target, usageAtomModule: queryImport.id, usageAtomExport: queryExport.exported,
+  return { ...target, split, usageAtomModule: queryImport.id, usageAtomExport: queryExport.exported,
     usageAtomExpression: `${target.requireName}(${JSON.stringify(queryImport.id)})[${JSON.stringify(queryExport.exported)}]` };
 }
 
@@ -197,10 +196,22 @@ function patchOwlUsage(source) {
 
 function findRspackUsageTarget(directory) {
   return unique(findFrontendModules(directory, {
-    all: ["codex.ambientUsage.railMenu.usage", "triggerButton"],
+    all: ["triggerButton", "reserveRemaining", "AmbientUsage"],
+    any: ["codex.ambientUsage.railMenu.usage", "ambientUsage.footer.weeklyRemaining"],
     test: (source, module) => moduleExports(module).some(item =>
       ["AmbientUsageRailMenu", "AmbientUsageSidebarMenu"].includes(item.exported)),
   }), "侧栏独立额度菜单模块");
+}
+
+function findUsageTargets(directory) {
+  const sidebar = findRspackSidebarTarget(directory);
+  const react = findRspackUsageTarget(directory);
+  const shells = findFrontendModules(directory, {
+    all: ["codex.ambientUsage.usageMenu.manageUsage", "reserveRemaining", "ambient_usage", "hideUsage", "sidebarInvite"],
+  });
+  const owl = sidebar.split || shells.length ? unique(shells, "OWL 侧栏额度模块") : null;
+  if (owl && owl.file === react.file) throw new Error("两套额度入口共用分块，拒绝覆盖");
+  return { sidebar, react, owl };
 }
 
 function usageMenuShape(source) {
@@ -243,11 +254,35 @@ function usageMenuShape(source) {
     triggerAssignment, buttonName: buttonAssignment.left.name, jsx: jsx.object.name };
 }
 
+function profileHooks(source, ast) {
+  const declarations = nodes(ast, node => node.type === "VariableDeclarator");
+  const auth = unique(declarations.filter(node => node.id.type === "ObjectPattern" &&
+    ["accountId", "authMethod", "userId"].every(name => props(node.id)[name])), "账户身份解构");
+  const layout = unique(nodes(ast, node => node.type === "ObjectExpression" &&
+    props(node).sidebarWidth && props(node).ambientSubtext), "账户布局");
+  const label = unique(nodes(ast, node => node.type === "CallExpression" &&
+    key(node.callee.property) === "formatMessage" &&
+    literal(props(node.arguments[0]).id) === "codex.profileFooter.settingsFallback"), "账户菜单翻译");
+  const hook = (owner, ref, count) => {
+    if (ref?.type !== "Identifier") throw new Error("账户 Hook 引用结构未知");
+    const scope = unique(nodes(ast, node => node.type === "FunctionExpression" &&
+      node.start < owner.start && owner.end < node.end &&
+      nodes(node.body, child => child === owner, { ownScope: true }).length), "账户 Hook 作用域");
+    const call = unique(nodes(scope.body, node => node.type === "VariableDeclarator" &&
+      node.id.name === ref.name && node.init?.type === "CallExpression" &&
+      node.init.arguments.length === count, { ownScope: true }), "账户 Hook 绑定").init;
+    return source.slice(call.callee.start, call.callee.end);
+  };
+  return { authHook: hook(auth, auth.init, 0), intlHook: hook(label, label.callee.object, 0),
+    readHook: hook(layout, props(layout).sidebarWidth, 1) };
+}
+
 function rspackUsageContext(sidebar, target) {
   if (sidebar.source.includes(MARKER) || sidebar.source.includes(RAIL_MARKER)) {
     throw new Error("检测到旧头像替换补丁，请使用本版官方原始资源重新应用");
   }
-  const shape = analyze(sidebar.source, parse(sidebar.source, { ecmaVersion: "latest" }), [], sidebar);
+  const ast = parse(sidebar.source, { ecmaVersion: "latest" });
+  const shape = sidebar.split ? profileHooks(sidebar.source, ast) : analyze(sidebar.source, ast, [], sidebar);
   const imports = moduleImports(sidebar);
   const hook = expression => {
     const parsed = parse(`(${expression})`, { ecmaVersion: "latest" }).body[0].expression;
@@ -515,19 +550,20 @@ function main() {
     const directory = path.join(SRC_DIR, name, "_asar", "webview", "assets");
     if (!platform && !fs.existsSync(directory)) continue;
     if (isRspackFrontend(directory)) {
-      const sidebar = findRspackSidebarTarget(directory);
-      const targetFile = sidebar.owl ? sidebar : findRspackUsageTarget(directory);
-      const result = sidebar.owl ? patchOwlUsage(sidebar.source)
-        : patchUsageMenuSource(targetFile.source, rspackUsageContext(sidebar, targetFile));
-      if (!["patched", "already-patched"].includes(result.status)) throw new Error(result.reason ?? result.status);
+      const { sidebar, react, owl } = findUsageTargets(directory);
+      const plans = [[react, patchUsageMenuSource(react.source, rspackUsageContext(sidebar, react))]];
+      if (owl) plans.push([owl, patchOwlUsage(owl.source)]);
       const importLine = 'import {renderSidebarUsage as '+RENDER+'} from "./'+MODULE+'";';
-      const body = result.source.replace(importLine, '/* '+MODULE+' */');
-      const chunk = replaceFrontendModule(targetFile, body, [importLine.replace('./'+MODULE,'../'+MODULE)]);
+      const chunks = plans.map(([target, result]) => {
+        if (!["patched", "already-patched"].includes(result.status)) throw new Error(result.reason ?? result.status);
+        const body = result.source.replace(importLine, '/* '+MODULE+' */');
+        return [target.file, replaceFrontendModule(target, body, [importLine.replace('./'+MODULE,'../'+MODULE)])];
+      });
       if (!check) {
-        fs.writeFileSync(targetFile.file, chunk);
+        for (const [file, chunk] of chunks) fs.writeFileSync(file, chunk);
         fs.copyFileSync(path.join(__dirname, "runtime", "sidebar-usage.mjs"), path.join(directory, MODULE));
       }
-      console.log(`[ok] Rspack 原生头像保留、右侧独立额度与共享查询${check ? "结构检查通过" : "已应用"}`);
+      console.log(`[ok] Rspack React${owl ? " + OWL" : ""} 侧栏额度${check ? "结构检查通过" : "已应用"}`);
       count++;
       continue;
     }
@@ -551,5 +587,5 @@ function main() {
 }
 if (require.main === module) main();
 module.exports = { MODULE, MARKER, RAIL_MARKER, MENU_MARKER, COMPONENT, ACCOUNT_COMPONENT, RENDER, findSidebarTarget,
-  findRspackSidebarTarget, findRspackUsageTarget, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
+  findRspackSidebarTarget, findUsageTargets, rspackUsageContext, usageMenuShape, patchUsageMenuSource,
   isSidebarSignature, patchRail, patchSource, patchOwlUsage };

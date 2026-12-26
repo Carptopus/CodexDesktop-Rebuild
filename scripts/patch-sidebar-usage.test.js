@@ -163,6 +163,20 @@ test("OWL 只替换额度按钮内部图形，保留原生点击和菜单，卸�
   }
 });
 
+test("双入口成品验收拒绝只打 OWL 或只打 React 的侧栏", () => {
+  const { verifyUsageEntrypoints } = require("./frontend-rspack-smoke");
+  const check = (react, owl) => {
+    const modules = [
+      { source: react + SOURCE },
+      { source: owl + "function shell(){return {desktopShell:true,sidebarInvite:false,reserveRemaining:0}}" },
+    ];
+    verifyUsageEntrypoints({ copies: token => modules.filter(item => item.source.includes(token)) }, true);
+  };
+  assert.throws(() => check("", MENU_MARKER), /React 额度菜单未应用补丁/);
+  assert.throws(() => check(MENU_MARKER, ""), /OWL 侧栏未应用补丁/);
+  check(MENU_MARKER, MENU_MARKER);
+});
+
 test("独立额度补丁幂等，缺少原生触发关系或标记时拒绝应用", () => {
   const patched = patchUsageMenuSource(SOURCE, context);
   assert.equal(patchUsageMenuSource(patched.source).status, "already-patched");

@@ -23,6 +23,7 @@ const reading = require("./patch-reading-layout");
 
 const TOKENS = [
   quota.MARKER, mcp.MARKER, pet.MARKER, invite.MARKER, "codex-rebuild-dialog-default",
+  "AmbientUsageSidebarMenu:", "AmbientUsageRailMenu:", "sidebarInvite:",
 ];
 
 const property = node => {
@@ -556,6 +557,18 @@ function verifyHidden(petTargets, inviteTargets) {
   return true;
 }
 
+// 从成品原生入口反查，避免补丁定位器漏掉的入口也被验收忽略。
+function verifyUsageEntrypoints(index, split) {
+  const menu = unique(index.copies("AmbientUsage", "React 额度菜单").filter(module =>
+    /AmbientUsage(?:Sidebar|Rail)Menu:/.test(module.source) && module.source.includes("triggerButton")), "React 额度菜单");
+  assert.ok(menu.source.includes(sidebar.MENU_MARKER), "React 额度菜单未应用补丁");
+  if (split) {
+    const shell = unique(index.copies("sidebarInvite:", "OWL 侧栏").filter(module =>
+      module.source.includes("desktopShell:") && module.source.includes("reserveRemaining")), "OWL 侧栏");
+    assert.ok(shell.source.includes(sidebar.MENU_MARKER), "OWL 侧栏未应用补丁");
+  }
+}
+
 function verifySidebarWithExistingSmoke(assets) {
   const result = spawnSync(process.execPath, [
     path.join(__dirname, "sidebar-usage-smoke.js"), "--assets", assets,
@@ -582,9 +595,9 @@ async function verifyRspackFrontend(assets) {
   verifyReading(index, readingSettings);
   verifyHidden(index.copies(pet.MARKER, "Pet"), index.copies(invite.MARKER, "邀请"));
 
-  const target = await sidebar.findRspackSidebarTarget(index.assets);
-  if (target.owl) assert.ok(target.source.includes(sidebar.MENU_MARKER), "OWL 额度入口必须已应用补丁");
-  else assert.ok(target.usageAtomExpression);
+  const target = sidebar.findRspackSidebarTarget(index.assets);
+  assert.ok(target.usageAtomExpression);
+  verifyUsageEntrypoints(index, target.split);
   const output = verifySidebarWithExistingSmoke(index.assets);
   return {
     passed: true,
@@ -594,7 +607,7 @@ async function verifyRspackFrontend(assets) {
     nativeAppearanceRow: true,
     dialogHeightPreserved: true,
     sidebarUsage: output,
-    sharedUsageAtom: target.owl ? "environment.profile.ambient.usage" : target.usageAtomExpression,
+    sharedUsageAtom: target.usageAtomExpression,
   };
 }
 
@@ -607,4 +620,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyRspackFrontend };
+module.exports = { moduleIndex, verifyModernQuota, verifyMcp, verifyUsageEntrypoints, verifyRspackFrontend };
